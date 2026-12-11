@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+﻿import React, { useState, useEffect, useRef } from 'react';
+import { createClient } from '@supabase/supabase-js';
 import {
   ShoppingBag,
   Clock,
@@ -15,20 +16,24 @@ import {
   Lock,
   Unlock,
   PackageCheck,
-  Calendar,
   AlertTriangle,
   Camera,
   Mail,
   Eye,
   Store,
-  ShoppingCart,
   ChevronRight,
-  Settings,
-  Calculator,
-  LogOut,
-  Key
+  Settings
 } from 'lucide-react';
 
+// --- KONFIGURASI SUPABASE ---
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const supabase = (supabaseUrl && supabaseAnonKey)
+  ? createClient(supabaseUrl, supabaseAnonKey)
+  : null;
+const SUPABASE_ROW_ID = 'nexpos_main_workspace';
+
+// --- HELPER FORMAT TANGGAL & WAKTU ---
 const getFormattedDate = (d = new Date()) => {
   const day = String(d.getDate()).padStart(2, '0');
   const month = String(d.getMonth() + 1).padStart(2, '0');
@@ -100,23 +105,6 @@ const INITIAL_PRODUCTS = [
 ];
 
 export default function App() {
-  const [isLoggedIn, setIsLoggedIn] = useState(() => {
-    return localStorage.getItem('nexpos_is_logged_in') === 'true';
-  });
-  const [currentUser, setCurrentUser] = useState(() => {
-    const saved = localStorage.getItem('nexpos_current_user');
-    return saved ? JSON.parse(saved) : null;
-  });
-
-  const [ownerPin, setOwnerPin] = useState(() => {
-    return localStorage.getItem('nexpos_owner_pin') || '1234';
-  });
-  const [cashierPin, setCashierPin] = useState(() => {
-    return localStorage.getItem('nexpos_cashier_pin') || '5678';
-  });
-  const [isChangePasswordModalOpen, setIsChangePasswordModalOpen] = useState(false);
-  const [isChangeCashierPinModalOpen, setIsChangeCashierPinModalOpen] = useState(false);
-
   const [outlets, setOutlets] = useState(() => {
     const saved = localStorage.getItem('nexpos_outlets');
     return saved ? JSON.parse(saved) : INITIAL_OUTLETS;
@@ -129,6 +117,11 @@ export default function App() {
 
   const [isOutletModalOpen, setIsOutletModalOpen] = useState(false);
   const [isManageOutletsModalOpen, setIsManageOutletsModalOpen] = useState(false);
+
+  const [activeRole, setActiveRole] = useState('cashier');
+  const [pinInput, setPinInput] = useState('');
+  const [isPinModalOpen, setIsPinModalOpen] = useState(false);
+  const [pinPurpose, setPinPurpose] = useState(null);
 
   const [currentTab, setCurrentTab] = useState('pos');
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
@@ -173,26 +166,148 @@ export default function App() {
     return saved ? JSON.parse(saved) : { out_1: [] };
   });
 
-  useEffect(() => { localStorage.setItem('nexpos_outlets', JSON.stringify(outlets)); }, [outlets]);
-  useEffect(() => { localStorage.setItem('nexpos_active_outlet_id', JSON.stringify(activeOutletId)); }, [activeOutletId]);
-  useEffect(() => { localStorage.setItem('nexpos_categories_map', JSON.stringify(categoriesMap)); }, [categoriesMap]);
-  useEffect(() => { localStorage.setItem('nexpos_products_map', JSON.stringify(productsMap)); }, [productsMap]);
-  useEffect(() => { localStorage.setItem('nexpos_ingredients_map', JSON.stringify(ingredientsMap)); }, [ingredientsMap]);
-  useEffect(() => { localStorage.setItem('nexpos_restock_logs_map', JSON.stringify(restockLogsMap)); }, [restockLogsMap]);
-  useEffect(() => { localStorage.setItem('nexpos_active_shifts_map', JSON.stringify(activeShiftsMap)); }, [activeShiftsMap]);
-  useEffect(() => { localStorage.setItem('nexpos_shift_history_map', JSON.stringify(shiftHistoryMap)); }, [shiftHistoryMap]);
-  useEffect(() => { localStorage.setItem('nexpos_transactions_map', JSON.stringify(transactionsMap)); }, [transactionsMap]);
-  useEffect(() => { localStorage.setItem('nexpos_expenses_map', JSON.stringify(expensesMap)); }, [expensesMap]);
-  useEffect(() => { localStorage.setItem('nexpos_owner_pin', ownerPin); }, [ownerPin]);
-  useEffect(() => { localStorage.setItem('nexpos_cashier_pin', cashierPin); }, [cashierPin]);
-  useEffect(() => { 
-    localStorage.setItem('nexpos_is_logged_in', isLoggedIn); 
-    localStorage.setItem('nexpos_current_user', JSON.stringify(currentUser));
-  }, [isLoggedIn, currentUser]);
+  const [syncStatus, setSyncStatus] = useState(supabase ? 'Menghubungkan...' : 'Lokal (Tanpa .env)');
+  const isHydratingFromCloudRef = useRef(false);
+  const hasHydratedOnceRef = useRef(false);
 
-  const activeRole = currentUser ? currentUser.role : 'cashier';
+  const applyRemoteRow = (row) => {
+    if (!row) return;
+    isHydratingFromCloudRef.current = true;
+    if (Array.isArray(row.outlets) && row.outlets.length > 0) setOutlets(row.outlets);
+    if (row.active_outlet_id) setActiveOutletId(row.active_outlet_id);
+    if (row.categories_map) setCategoriesMap(row.categories_map);
+    if (row.products_map) setProductsMap(row.products_map);
+    if (row.ingredients_map) setIngredientsMap(row.ingredients_map);
+    if (row.restock_logs_map) setRestockLogsMap(row.restock_logs_map);
+    if (row.active_shifts_map) setActiveShiftsMap(row.active_shifts_map);
+    if (row.shift_history_map) setShiftHistoryMap(row.shift_history_map);
+    if (row.transactions_map) setTransactionsMap(row.transactions_map);
+    if (row.expenses_map) setExpensesMap(row.expenses_map);
+    setSyncStatus('Tersinkron Cloud');
+    setTimeout(() => {
+      isHydratingFromCloudRef.current = false;
+      hasHydratedOnceRef.current = true;
+    }, 100);
+  };
+
+  useEffect(() => {
+    if (!supabase) return;
+
+    let active = true;
+    const loadFromSupabase = async () => {
+      setSyncStatus('Menyinkronkan...');
+      const { data, error } = await supabase
+        .from('nexpos_store_state')
+        .select('*')
+        .eq('id', SUPABASE_ROW_ID)
+        .maybeSingle();
+
+      if (!active) return;
+      if (error) {
+        setSyncStatus('Fallback Lokal');
+        hasHydratedOnceRef.current = true;
+        return;
+      }
+
+      if (data) {
+        applyRemoteRow(data);
+      } else {
+        const seedPayload = {
+          id: SUPABASE_ROW_ID,
+          outlets,
+          active_outlet_id: activeOutletId,
+          categories_map: categoriesMap,
+          products_map: productsMap,
+          ingredients_map: ingredientsMap,
+          restock_logs_map: restockLogsMap,
+          active_shifts_map: activeShiftsMap,
+          shift_history_map: shiftHistoryMap,
+          transactions_map: transactionsMap,
+          expenses_map: expensesMap,
+          updated_at: new Date().toISOString()
+        };
+        await supabase.from('nexpos_store_state').upsert(seedPayload);
+        setSyncStatus('Tersinkron Cloud');
+        hasHydratedOnceRef.current = true;
+      }
+    };
+
+    loadFromSupabase();
+
+    const channel = supabase
+      .channel('nexpos_store_state_channel')
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'nexpos_store_state',
+          filter: `id=eq.${SUPABASE_ROW_ID}`
+        },
+        (payload) => {
+          if (payload.new) applyRemoteRow(payload.new);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      supabase.removeChannel(channel);
+    };
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('nexpos_outlets', JSON.stringify(outlets));
+    localStorage.setItem('nexpos_active_outlet_id', JSON.stringify(activeOutletId));
+    localStorage.setItem('nexpos_categories_map', JSON.stringify(categoriesMap));
+    localStorage.setItem('nexpos_products_map', JSON.stringify(productsMap));
+    localStorage.setItem('nexpos_ingredients_map', JSON.stringify(ingredientsMap));
+    localStorage.setItem('nexpos_restock_logs_map', JSON.stringify(restockLogsMap));
+    localStorage.setItem('nexpos_active_shifts_map', JSON.stringify(activeShiftsMap));
+    localStorage.setItem('nexpos_shift_history_map', JSON.stringify(shiftHistoryMap));
+    localStorage.setItem('nexpos_transactions_map', JSON.stringify(transactionsMap));
+    localStorage.setItem('nexpos_expenses_map', JSON.stringify(expensesMap));
+
+    if (!supabase || isHydratingFromCloudRef.current || !hasHydratedOnceRef.current) return;
+
+    const timer = setTimeout(async () => {
+      setSyncStatus('Menyimpan...');
+      const { error } = await supabase
+        .from('nexpos_store_state')
+        .upsert({
+          id: SUPABASE_ROW_ID,
+          outlets,
+          active_outlet_id: activeOutletId,
+          categories_map: categoriesMap,
+          products_map: productsMap,
+          ingredients_map: ingredientsMap,
+          restock_logs_map: restockLogsMap,
+          active_shifts_map: activeShiftsMap,
+          shift_history_map: shiftHistoryMap,
+          transactions_map: transactionsMap,
+          expenses_map: expensesMap,
+          updated_at: new Date().toISOString()
+        });
+
+      setSyncStatus(error ? 'Fallback Lokal' : 'Tersinkron Cloud');
+    }, 450);
+
+    return () => clearTimeout(timer);
+  }, [
+    outlets,
+    activeOutletId,
+    categoriesMap,
+    productsMap,
+    ingredientsMap,
+    restockLogsMap,
+    activeShiftsMap,
+    shiftHistoryMap,
+    transactionsMap,
+    expensesMap
+  ]);
+
   const currentOutletObj = outlets.find(o => o.id === activeOutletId) || outlets[0] || { id: 'out_1', name: 'Outlet Utama' };
-  
+
   const categories = categoriesMap[activeOutletId] || ['Semua', 'Makanan', 'Minuman'];
   const products = productsMap[activeOutletId] || [];
   const ingredients = ingredientsMap[activeOutletId] || [];
@@ -221,7 +336,7 @@ export default function App() {
   const [selectedCategory, setSelectedCategory] = useState('Semua');
   const [orderType, setOrderType] = useState('dineIn');
   const [cart, setCart] = useState([]);
-  
+
   const [customerName, setCustomerName] = useState('');
   const [tableNumber, setTableNumber] = useState('');
 
@@ -257,93 +372,6 @@ export default function App() {
   const [reportFilterType, setReportFilterType] = useState('daily');
   const [reportDate, setReportDate] = useState(getFormattedDate());
   const [reportMonth, setReportMonth] = useState(getFormattedMonth());
-
-  const handleLoginSubmit = (e) => {
-    e.preventDefault();
-    const role = e.target.loginRole.value;
-    const inputPass = e.target.loginPassword.value;
-    const cashierNameInput = e.target.cashierUser.value.trim();
-
-    if (!inputPass) {
-      alert('Password / PIN tidak boleh kosong!');
-      return;
-    }
-
-    if (role === 'owner') {
-      if (inputPass === ownerPin) {
-        setIsLoggedIn(true);
-        setCurrentUser({ username: 'Owner Utama', role: 'owner' });
-      } else {
-        alert('PIN Owner Salah! Akses ditolak.');
-        return;
-      }
-    } else {
-      if (!cashierNameInput) {
-        alert('Nama Kasir wajib diisi!');
-        return;
-      }
-      if (inputPass === cashierPin) {
-        setIsLoggedIn(true);
-        setCurrentUser({ username: cashierNameInput, role: 'cashier' });
-      } else {
-        alert('PIN Kasir Salah! Akses ditolak.');
-        return;
-      }
-    }
-  };
-
-  const handleLogout = () => {
-    if (confirm('Apakah Anda ingin keluar (Logout) dari sistem?')) {
-      setIsLoggedIn(false);
-      setCurrentUser(null);
-      setCart([]);
-    }
-  };
-
-  const handleChangePasswordSubmit = (e) => {
-    e.preventDefault();
-    const oldPin = e.target.oldPin.value;
-    const newPin = e.target.newPin.value;
-    const confirmPin = e.target.confirmPin.value;
-
-    if (oldPin !== ownerPin) {
-      alert('PIN Lama Owner salah!');
-      return;
-    }
-    if (newPin !== confirmPin) {
-      alert('Konfirmasi PIN baru tidak sesuai!');
-      return;
-    }
-    if (newPin.length < 4) {
-      alert('PIN minimal 4 karakter/angka!');
-      return;
-    }
-
-    setOwnerPin(newPin);
-    setIsChangePasswordModalOpen(false);
-    alert('PIN Owner berhasil diubah! Gunakan PIN baru untuk login selanjutnya.');
-    e.target.reset();
-  };
-
-  const handleChangeCashierPinSubmit = (e) => {
-    e.preventDefault();
-    const newPin = e.target.newCashierPin.value;
-    const confirmPin = e.target.confirmCashierPin.value;
-
-    if (newPin !== confirmPin) {
-      alert('Konfirmasi PIN baru kasir tidak sesuai!');
-      return;
-    }
-    if (newPin.length < 4) {
-      alert('PIN minimal 4 karakter/angka!');
-      return;
-    }
-
-    setCashierPin(newPin);
-    setIsChangeCashierPinModalOpen(false);
-    alert('PIN Kasir berhasil diubah oleh Owner!');
-    e.target.reset();
-  };
 
   const calculateProductHPP = (recipeList) => {
     if (!recipeList || recipeList.length === 0) return 0;
@@ -407,6 +435,19 @@ export default function App() {
         setActiveOutletId(updatedOutlets[0].id);
       }
       alert(`Outlet "${outletName}" berhasil dihapus.`);
+    }
+  };
+
+  const handlePinSubmit = () => {
+    if (pinInput === '1234') {
+      if (pinPurpose === 'switch_owner') {
+        setActiveRole('owner');
+        setIsPinModalOpen(false);
+      }
+      setPinInput('');
+    } else {
+      alert('PIN Salah! (PIN Default Owner: 1234)');
+      setPinInput('');
     }
   };
 
@@ -903,59 +944,20 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
     </div>
   );
 
-  if (!isLoggedIn) {
-    return (
-      <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4 font-sans text-slate-800">
-        <div className="bg-white w-full max-w-sm rounded-3xl shadow-2xl p-6 sm:p-8 space-y-6">
-          <div className="text-center space-y-2">
-            <div className="bg-amber-500 w-14 h-14 mx-auto rounded-2xl flex items-center justify-center text-slate-900 shadow-lg">
-              <Coffee className="w-8 h-8" />
-            </div>
-            <h1 className="text-xl font-black tracking-wider text-slate-900">NEXPOS LOGIN</h1>
-            <p className="text-xs text-slate-500">Sistem Kasir & Manajemen F&B Terintegrasi</p>
-          </div>
-
-          <form onSubmit={handleLoginSubmit} className="space-y-4 text-xs">
-            <div>
-              <label className="block mb-1.5 font-bold text-slate-700">Pilih Peran (Role)</label>
-              <select name="loginRole" className="w-full p-3 border-2 rounded-xl font-bold bg-slate-50 focus:border-amber-500 outline-none">
-                <option value="cashier">Kasir (Staff Toko)</option>
-                <option value="owner">Owner / Administrator</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block mb-1.5 font-bold text-slate-700">Nama Kasir / Petugas</label>
-              <input name="cashierUser" placeholder="Masukkan nama Anda (wajib untuk kasir)" className="w-full p-3 border-2 rounded-xl bg-slate-50 focus:border-amber-500 outline-none" />
-            </div>
-
-            <div>
-              <label className="block mb-1.5 font-bold text-slate-700">PIN / Password (Owner: 1234 | Kasir: 5678)</label>
-              <input type="password" name="loginPassword" placeholder="Masukkan PIN akses" className="w-full p-3 border-2 rounded-xl bg-slate-50 focus:border-amber-500 outline-none font-bold text-center tracking-widest text-base" />
-            </div>
-
-            <button type="submit" className="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-black py-3.5 rounded-xl text-sm transition shadow-lg active:scale-98">
-              MASUK KE SISTEM
-            </button>
-          </form>
-
-          <div className="text-center pt-2 border-t text-[10px] text-slate-400">
-            NEXPOS F&B Automation System v2.0
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="min-h-screen bg-slate-100 text-slate-800 flex flex-col font-sans pb-16 md:pb-0">
-      
+
+      {/* NAVBAR TOP */}
       <header className="bg-slate-900 text-white px-3 sm:px-4 py-2.5 shadow-md flex items-center justify-between sticky top-0 z-30">
         <div className="flex items-center space-x-2 sm:space-x-3">
           <div className="bg-amber-500 p-1.5 sm:p-2 rounded-lg text-slate-900 font-extrabold flex items-center text-xs sm:text-sm">
             <Coffee className="w-4 h-4 sm:w-5 sm:h-5 mr-1"/>
             <span>NEXPOS</span>
           </div>
+
+          <span className="hidden sm:inline-block text-[10px] px-2 py-0.5 rounded bg-slate-800 text-amber-400 border border-slate-700 font-semibold">
+            {syncStatus}
+          </span>
 
           <div className="relative flex items-center bg-slate-800 rounded-lg border border-slate-700 px-2 py-1">
             <Store className="w-3.5 h-3.5 text-amber-400 mr-1"/>
@@ -1009,40 +1011,31 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           <button onClick={() => setCurrentTab('history')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'history' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Receipt className="w-4 h-4 mr-1"/>Riwayat</button>
         </div>
 
-        <div className="flex items-center space-x-1.5 sm:space-x-2">
-          {activeRole === 'owner' ? (
-            <div className="flex items-center space-x-1.5">
-              <button
-                onClick={() => setIsChangePasswordModalOpen(true)}
-                className="bg-slate-800 hover:bg-slate-700 text-amber-400 text-[10px] sm:text-xs px-2.5 py-1.5 rounded-lg border border-slate-700 flex items-center font-bold"
-              >
-                <Key className="w-3.5 h-3.5 mr-1"/> Ganti PIN Owner
-              </button>
-              <button
-                onClick={() => setIsChangeCashierPinModalOpen(true)}
-                className="bg-slate-800 hover:bg-slate-700 text-amber-400 text-[10px] sm:text-xs px-2.5 py-1.5 rounded-lg border border-slate-700 flex items-center font-bold"
-              >
-                <Key className="w-3.5 h-3.5 mr-1"/> Ganti PIN Kasir
-              </button>
-            </div>
+        <div>
+          {activeRole === 'cashier' ? (
+            <button
+              onClick={() => { setPinPurpose('switch_owner'); setIsPinModalOpen(true); }}
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] sm:text-xs px-2.5 py-1 sm:py-1.5 rounded-lg border border-slate-700 flex items-center font-medium"
+            >
+              <Lock className="w-3 h-3 mr-1 text-amber-400"/>
+              Mode Kasir
+            </button>
           ) : (
-            <span className="text-[11px] text-slate-300 font-semibold px-2.5 py-1 bg-slate-800 rounded-lg">
-              👤 {currentUser?.username} (Kasir)
-            </span>
+            <button
+              onClick={() => setActiveRole('cashier')}
+              className="bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] sm:text-xs px-2.5 py-1 sm:py-1.5 rounded-lg flex items-center font-bold"
+            >
+              <Unlock className="w-3 h-3 mr-1"/>
+              Owner
+            </button>
           )}
-
-          <button
-            onClick={handleLogout}
-            className="bg-rose-600 hover:bg-rose-500 text-white text-[10px] sm:text-xs px-2.5 py-1.5 rounded-lg flex items-center font-bold"
-            title="Keluar / Logout"
-          >
-            <LogOut className="w-3 h-3 mr-1"/> Keluar
-          </button>
         </div>
       </header>
 
+      {/* MAIN CONTENT AREA */}
       <main className="flex-1 flex flex-col overflow-hidden">
 
+        {/* TAB 1: KASIR / POS */}
         {currentTab === 'pos' && (
           <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
             <div className="flex-1 flex flex-col overflow-y-auto p-3 sm:p-4 space-y-3 sm:space-y-4 pb-20 md:pb-4">
@@ -1155,11 +1148,12 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           </div>
         )}
 
+        {/* TAB 2: SHIFT KASIR */}
         {currentTab === 'shift' && (
-          <div className="p-4 sm:p-6 max-w-md mx-auto w-full overflow-y-auto">
+          <div className="p-4 sm:p-6 max-w-md mx-auto w-full overflow-y-auto space-y-4">
             <div className="bg-white p-5 sm:p-6 rounded-2xl shadow-sm border space-y-4 text-xs">
               <div className="flex justify-between items-center border-b pb-2">
-                <h3 className="font-bold text-sm text-slate-800">Shift Kasir: {currentOutletObj.name}</h3>
+                <h3 className="font-bold text-sm text-slate-800">Shift & Absensi Kasir: {currentOutletObj.name}</h3>
                 <span className="bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded text-[10px]">
                   {currentOutletObj.name}
                 </span>
@@ -1180,6 +1174,8 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
 
                   const newShiftObj = {
                     id: 'SHIFT-' + Date.now(),
+                    outletId: activeOutletId,
+                    outletName: currentOutletObj.name,
                     cashierName,
                     startCash,
                     startTime: getFormattedTime(now),
@@ -1193,7 +1189,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                 }} className="space-y-3">
                   <div>
                     <label className="block mb-1 font-semibold text-slate-700">Nama Kasir Bertugas</label>
-                    <input required name="cashierName" defaultValue={currentUser?.username || ''} className="w-full p-2.5 border rounded-xl" placeholder="Nama Kasir" />
+                    <input required name="cashierName" className="w-full p-2.5 border rounded-xl" placeholder="Nama Kasir" />
                   </div>
                   <div>
                     <label className="block mb-1 font-semibold text-slate-700">Modal Kas Awal (Rp)</label>
@@ -1286,9 +1282,31 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                 </div>
               )}
             </div>
+
+            {shiftHistory.length > 0 && (
+              <div className="bg-white p-4 rounded-2xl border space-y-2 text-xs">
+                <h4 className="font-bold text-slate-800">Riwayat Shift & Absensi ({currentOutletObj.name})</h4>
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {shiftHistory.map(sh => (
+                    <div key={sh.id} className="p-2.5 bg-slate-50 rounded-xl border flex justify-between items-center">
+                      <div>
+                        <span className="font-bold text-slate-800">{sh.cashierName}</span>
+                        <div className="text-[10px] text-slate-500">
+                          {getDisplayDate(sh.startDate)} • Buka {sh.startTime} - Tutup {sh.endTime || '-'}
+                        </div>
+                      </div>
+                      <div className="text-right font-bold text-slate-700">
+                        Rp {(sh.endCashPhysical || 0).toLocaleString('id-ID')}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
+        {/* TAB 3: STOK GUDANG & HPP BAHAN */}
         {currentTab === 'stock' && (
           <div className="p-4 sm:p-6 max-w-5xl mx-auto w-full space-y-4 overflow-y-auto">
             <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-2">
@@ -1400,6 +1418,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           </div>
         )}
 
+        {/* TAB 4: PENGELUARAN */}
         {currentTab === 'expenses' && (
           <div className="p-4 sm:p-6 max-w-5xl mx-auto w-full space-y-4 overflow-y-auto">
             <div className="grid md:grid-cols-3 gap-4">
@@ -1465,6 +1484,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           </div>
         )}
 
+        {/* TAB 5: KELOLA MENU & RESEP HPP (OWNER ONLY) */}
         {currentTab === 'products' && activeRole === 'owner' && (
           <div className="p-4 sm:p-6 max-w-5xl mx-auto w-full space-y-4 overflow-y-auto">
             <div className="flex justify-between items-center">
@@ -1558,6 +1578,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           </div>
         )}
 
+        {/* TAB 6: LAPORAN KEUANGAN & HPP (OWNER ONLY) */}
         {currentTab === 'reports' && activeRole === 'owner' && (
           <div className="p-4 sm:p-6 max-w-5xl mx-auto w-full space-y-4 sm:space-y-6 text-xs overflow-y-auto">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
@@ -1593,8 +1614,15 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                 )}
 
                 <button
+                  onClick={generateWhatsAppReport}
+                  className="bg-emerald-600 text-white px-2.5 py-1 rounded font-bold flex items-center text-xs"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 mr-1"/> WA
+                </button>
+
+                <button
                   onClick={() => setIsEmailModalOpen(true)}
-                  className="bg-slate-900 text-white px-2.5 py-1 rounded font-bold flex items-center text-xs ml-auto"
+                  className="bg-slate-900 text-white px-2.5 py-1 rounded font-bold flex items-center text-xs"
                 >
                   <Mail className="w-3.5 h-3.5 mr-1"/> Email
                 </button>
@@ -1643,6 +1671,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           </div>
         )}
 
+        {/* TAB 7: RIWAYAT TRANSAKSI */}
         {currentTab === 'history' && (
           <div className="p-4 sm:p-6 max-w-5xl mx-auto w-full space-y-4 overflow-y-auto">
             <h3 className="font-bold text-sm sm:text-base">Riwayat Transaksi Pelanggan ({currentOutletObj.name})</h3>
@@ -1705,6 +1734,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
 
       </main>
 
+      {/* MOBILE BOTTOM NAVIGATION BAR */}
       <div className="md:hidden fixed bottom-0 left-0 right-0 bg-slate-900 border-t border-slate-800 text-slate-400 flex justify-around items-center py-2 z-30 px-1">
         <button onClick={() => setCurrentTab('pos')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'pos' ? 'text-amber-400' : ''}`}>
           <ShoppingBag className="w-5 h-5"/>
@@ -1740,60 +1770,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </button>
       </div>
 
-      {isChangePasswordModalOpen && activeRole === 'owner' && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-4 text-xs">
-            <div className="flex justify-between items-center font-bold text-sm border-b pb-2">
-              <span className="flex items-center"><Key className="w-4 h-4 mr-1 text-amber-500"/> Ganti PIN Owner</span>
-              <button onClick={() => setIsChangePasswordModalOpen(false)}><X className="w-5 h-5 text-slate-400"/></button>
-            </div>
-            <form onSubmit={handleChangePasswordSubmit} className="space-y-3">
-              <div>
-                <label className="block mb-1 font-bold text-slate-700">PIN Lama Owner</label>
-                <input required type="password" name="oldPin" className="w-full p-2.5 border rounded-xl font-bold tracking-widest text-center" placeholder="****" />
-              </div>
-              <div>
-                <label className="block mb-1 font-bold text-slate-700">PIN Baru</label>
-                <input required type="password" name="newPin" className="w-full p-2.5 border rounded-xl font-bold tracking-widest text-center" placeholder="****" />
-              </div>
-              <div>
-                <label className="block mb-1 font-bold text-slate-700">Konfirmasi PIN Baru</label>
-                <input required type="password" name="confirmPin" className="w-full p-2.5 border rounded-xl font-bold tracking-widest text-center" placeholder="****" />
-              </div>
-              <div className="flex space-x-2 pt-2">
-                <button type="button" onClick={() => setIsChangePasswordModalOpen(false)} className="flex-1 py-2.5 border rounded-xl">Batal</button>
-                <button type="submit" className="flex-1 py-2.5 bg-amber-500 text-slate-950 font-black rounded-xl">Simpan PIN Baru</button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {isChangeCashierPinModalOpen && activeRole === 'owner' && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-4 text-xs">
-            <div className="flex justify-between items-center font-bold text-sm border-b pb-2">
-              <span className="flex items-center"><Key className="w-4 h-4 mr-1 text-amber-500"/> Ganti PIN Kasir (Oleh Owner)</span>
-              <button onClick={() => setIsChangeCashierPinModalOpen(false)}><X className="w-5 h-5 text-slate-400"/></button>
-            </div>
-            <form onSubmit={handleChangeCashierPinSubmit} className="space-y-3">
-              <div>
-                <label className="block mb-1 font-bold text-slate-700">PIN Baru untuk Kasir</label>
-                <input required type="password" name="newCashierPin" className="w-full p-2.5 border rounded-xl font-bold tracking-widest text-center" placeholder="****" />
-              </div>
-              <div>
-                <label className="block mb-1 font-bold text-slate-700">Konfirmasi PIN Baru Kasir</label>
-                <input required type="password" name="confirmCashierPin" className="w-full p-2.5 border rounded-xl font-bold tracking-widest text-center" placeholder="****" />
-              </div>
-              <div className="flex space-x-2 pt-2">
-                <button type="button" onClick={() => setIsChangeCashierPinModalOpen(false)} className="flex-1 py-2.5 border rounded-xl">Batal</button>
-                <button type="submit" className="flex-1 py-2.5 bg-amber-500 text-slate-950 font-black rounded-xl">Simpan PIN Kasir</button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
+      {/* --- MODAL BUAT OUTLET BARU --- */}
       {isOutletModalOpen && activeRole === 'owner' && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-4 text-xs">
@@ -1815,6 +1792,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL KELOLA OUTLET --- */}
       {isManageOutletsModalOpen && activeRole === 'owner' && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-md rounded-2xl p-5 space-y-4 text-xs">
@@ -1848,6 +1826,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL CUSTOMIZING PRODUCT (VARIAN) --- */}
       {customizingProduct && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-md rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[85vh]">
@@ -1905,6 +1884,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL CHECKOUT PEMBAYARAN --- */}
       {isCheckoutModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-sm rounded-2xl shadow-xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
@@ -1955,6 +1935,13 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                   }
                 }} className="w-full text-xs" />
                 {paymentProofPhoto && <img src={paymentProofPhoto} alt="Bukti" className="h-28 w-full object-cover rounded border" />}
+                <input
+                  type="text"
+                  value={paymentMissingReason}
+                  onChange={(e) => setPaymentMissingReason(e.target.value)}
+                  placeholder="Alasan jika tidak ada foto bukti (opsional)"
+                  className="w-full p-2 border rounded-xl text-xs"
+                />
               </div>
             )}
             <button
@@ -1968,6 +1955,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL STRUK --- */}
       {isReceiptModalOpen && lastReceipt && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-sm rounded-2xl shadow-xl overflow-hidden p-4 space-y-3 text-xs font-mono">
@@ -1999,6 +1987,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL TAMBAH/EDIT PRODUK & KUSTOM VARIAN & RESEP HPP --- */}
       {isProductModalOpen && activeRole === 'owner' && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-lg rounded-2xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
@@ -2039,7 +2028,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
 
               <div className="pt-3 border-t space-y-3">
                 <h4 className="font-bold text-slate-800">Kelola Varian & Topping Menu</h4>
-                
+
                 <div className="p-3 bg-slate-50 rounded-xl border space-y-2">
                   <span className="font-semibold text-slate-700 block">Buat Grup Varian Baru</span>
                   <div className="flex gap-2">
@@ -2202,6 +2191,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL TAMBAH BAHAN BAKU & COST --- */}
       {isIngredientModalOpen && activeRole === 'owner' && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-3 text-xs">
@@ -2240,6 +2230,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL RESTOK --- */}
       {isRestockModalOpen && selectedIngredientForRestock && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-xs rounded-2xl p-5 space-y-3 text-xs">
@@ -2259,6 +2250,20 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
+      {/* --- MODAL LIHAT BUKTI PEMBAYARAN --- */}
+      {viewingProofModal && (
+        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-4 space-y-3 text-xs text-center">
+            <h4 className="font-bold text-sm text-slate-800">Bukti Pembayaran</h4>
+            <img src={viewingProofModal} alt="Bukti" className="w-full h-64 object-contain rounded-xl border bg-slate-50" />
+            <button onClick={() => setViewingProofModal(null)} className="w-full py-2 bg-slate-900 text-white font-bold rounded-xl">
+              Tutup
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* --- MODAL EMAIL LAPORAN --- */}
       {isEmailModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white max-w-lg w-full rounded-2xl p-5 space-y-4 text-xs">
@@ -2272,6 +2277,27 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
             >
               Buka Aplikasi Email
             </a>
+          </div>
+        </div>
+      )}
+
+      {/* --- MODAL PIN OWNER --- */}
+      {isPinModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white w-full max-w-xs rounded-2xl p-6 text-center space-y-3">
+            <h4 className="font-bold text-sm">Masukkan PIN Owner</h4>
+            <p className="text-[11px] text-slate-400">PIN Default: 1234</p>
+            <input
+              type="password"
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value)}
+              className="w-full text-center border p-2 rounded-xl text-lg font-bold"
+              placeholder="****"
+            />
+            <div className="flex space-x-2">
+              <button onClick={() => setIsPinModalOpen(false)} className="flex-1 py-2 border rounded-xl text-xs">Batal</button>
+              <button onClick={handlePinSubmit} className="flex-1 py-2 bg-slate-900 text-white font-bold rounded-xl text-xs">Masuk</button>
+            </div>
           </div>
         </div>
       )}
