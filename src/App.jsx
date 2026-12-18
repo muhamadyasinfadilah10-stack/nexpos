@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import {
   ShoppingBag,
@@ -134,6 +134,87 @@ const normalizeCloudPayload = (data = {}) => ({
   transactions_map: data.transactions_map && typeof data.transactions_map === 'object' ? data.transactions_map : { out_1: [] },
   expenses_map: data.expenses_map && typeof data.expenses_map === 'object' ? data.expenses_map : { out_1: [] }
 });
+
+
+const SUPABASE_STORAGE_BUCKET = 'nexpos-images';
+
+const compressImageToJpeg = (file, maxWidth = 800, quality = 0.78) => {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxWidth / img.width);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(objectUrl);
+      canvas.toBlob(
+        (blob) => (blob ? resolve(blob) : reject(new Error('Gagal mengompres gambar.'))),
+        'image/jpeg',
+        quality
+      );
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('File gambar tidak bisa dibaca.'));
+    };
+    img.src = objectUrl;
+  });
+};
+
+const uploadProductImageToSupabase = async (file, outletId) => {
+  if (!supabase) throw new Error('Supabase belum terhubung.');
+  if (!file.type.startsWith('image/')) throw new Error('Pilih file gambar (JPG/PNG/WebP).');
+
+  const blob = await compressImageToJpeg(file, 800, 0.78);
+  const filePath = 'products/' + outletId + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.jpg';
+
+  const { error } = await supabase.storage
+    .from(SUPABASE_STORAGE_BUCKET)
+    .upload(filePath, blob, {
+      contentType: 'image/jpeg',
+      cacheControl: '31536000',
+      upsert: false
+    });
+
+  if (error) throw error;
+
+  const { data } = supabase.storage
+    .from(SUPABASE_STORAGE_BUCKET)
+    .getPublicUrl(filePath);
+
+  return data.publicUrl;
+};
+
+function ProductImage({ src, alt, className = '', iconClassName = 'w-7 h-7', showFallbackText = true }) {
+  const [hasError, setHasError] = useState(false);
+
+  useEffect(() => {
+    setHasError(false);
+  }, [src]);
+
+  if (!src || !src.trim() || hasError) {
+    return (
+      <div className={'bg-slate-200 text-slate-400 flex flex-col items-center justify-center ' + className}>
+        <Coffee className={iconClassName} />
+        {showFallbackText && <span className="text-[10px] font-semibold mt-1">Tanpa Foto</span>}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src.trim()}
+      alt={alt}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setHasError(true)}
+      className={className}
+    />
+  );
+}
 
 export default function App() {
   // --- AUTH STATE ---
@@ -512,6 +593,8 @@ export default function App() {
   const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
 
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
+  const [formImageUrl, setFormImageUrl] = useState('');
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
   const [formCustomGroups, setFormCustomGroups] = useState([]);
   const [formRecipe, setFormRecipe] = useState([]);
@@ -900,13 +983,30 @@ export default function App() {
       setEditingProduct(prod);
       setFormCustomGroups(prod.customGroups ? JSON.parse(JSON.stringify(prod.customGroups)) : []);
       setFormRecipe(prod.recipe ? JSON.parse(JSON.stringify(prod.recipe)) : []);
+      setFormImageUrl(prod.image || '');
     } else {
       setEditingProduct(null);
       setFormCustomGroups([]);
       setFormRecipe([]);
+      setFormImageUrl('');
     }
     setNewGroupNameInput('');
     setIsProductModalOpen(true);
+  };
+
+  const handleUploadProductImage = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsUploadingImage(true);
+    try {
+      const publicUrl = await uploadProductImageToSupabase(file, activeOutletId);
+      setFormImageUrl(publicUrl);
+    } catch (err) {
+      alert('Gagal upload gambar: ' + (err.message || 'Cek bucket nexpos-images di Supabase.'));
+    } finally {
+      setIsUploadingImage(false);
+      e.target.value = '';
+    }
   };
 
   const handleAddGroupToProductForm = () => {
@@ -943,13 +1043,17 @@ export default function App() {
 
   const handleSaveProduct = (e) => {
     e.preventDefault();
+    if (isUploadingImage) {
+      alert('Tunggu proses upload foto selesai terlebih dahulu.');
+      return;
+    }
     const form = e.target;
     const prodName = form.prodName.value;
     const category = form.category.value;
     const priceDineIn = Number(form.priceDineIn.value);
     const priceTakeaway = Number(form.priceTakeaway.value);
     const priceOnline = Number(form.priceOnline.value);
-    const imageUrl = form.imageUrl.value || 'https://images.unsplash.com/photo-1541167760496-1628856ab772?auto=format&fit=crop&q=80&w=400';
+    const imageUrl = formImageUrl.trim();
 
     if (editingProduct) {
       setProducts((prev) => prev.map((p) => p.id === editingProduct.id ? {
@@ -1343,7 +1447,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                         onClick={() => handleSelectProduct(prod)}
                         className="bg-white rounded-xl shadow-sm border border-slate-200 hover:border-amber-500 transition active:scale-98 cursor-pointer flex flex-col overflow-hidden group"
                       >
-                        <img src={prod.image} alt={prod.name} className="h-24 sm:h-28 w-full object-cover group-hover:scale-105 transition" />
+                        <ProductImage src={prod.image} alt={prod.name} className="h-24 sm:h-28 w-full object-cover group-hover:scale-105 transition" />
                         <div className="p-2.5 flex-1 flex flex-col justify-between">
                           <h4 className="font-bold text-slate-800 text-xs line-clamp-1">{prod.name}</h4>
                           <div className="mt-1 flex justify-between items-center">
@@ -2330,9 +2434,57 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                   <input required type="number" name="priceOnline" defaultValue={editingProduct ? editingProduct.prices.online : ''} className="w-full p-2 border rounded-xl" placeholder="12000" />
                 </div>
               </div>
-              <div>
-                <label className="block mb-1 font-medium">URL Gambar</label>
-                <input name="imageUrl" defaultValue={editingProduct ? editingProduct.image : ''} className="w-full p-2 border rounded-xl" placeholder="https://..." />
+              <div className="space-y-2">
+                <label className="block font-medium">Foto Menu (Upload atau URL Langsung)</label>
+
+                <div className="flex items-center gap-3 p-2.5 bg-slate-50 border rounded-xl">
+                  <ProductImage
+                    src={formImageUrl}
+                    alt="Preview menu"
+                    className="w-16 h-16 rounded-lg object-cover border shrink-0"
+                    iconClassName="w-5 h-5"
+                    showFallbackText={false}
+                  />
+                  <div className="flex-1 space-y-1.5">
+                    <div className="flex flex-wrap gap-2">
+                      <label className="cursor-pointer bg-slate-900 hover:bg-slate-800 text-white font-bold px-3 py-1.5 rounded-lg inline-flex items-center">
+                        <Camera className="w-3.5 h-3.5 mr-1.5" />
+                        <span>{isUploadingImage ? 'Mengupload...' : 'Upload Foto'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={handleUploadProductImage}
+                          disabled={isUploadingImage}
+                          className="hidden"
+                        />
+                      </label>
+                      {formImageUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setFormImageUrl('')}
+                          className="px-2.5 py-1.5 border border-rose-200 text-rose-600 rounded-lg font-semibold"
+                        >
+                          Hapus Foto
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-slate-500">
+                      Foto otomatis dikompres &amp; disimpan ke cloud Supabase.
+                    </p>
+                  </div>
+                </div>
+
+                <input
+                  type="url"
+                  name="imageUrl"
+                  value={formImageUrl}
+                  onChange={(e) => setFormImageUrl(e.target.value)}
+                  className="w-full p-2 border rounded-xl"
+                  placeholder="Atau tempel direct link gambar (.jpg / .png / .webp)"
+                />
+                <p className="text-[10px] text-slate-400">
+                  Jangan pakai link halaman Google Images, Instagram, atau Google Drive (/view).
+                </p>
               </div>
 
               <div className="pt-3 border-t space-y-3">
