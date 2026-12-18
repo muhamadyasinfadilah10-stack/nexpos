@@ -20,9 +20,11 @@ import {
   Camera,
   Mail,
   Eye,
+  EyeOff,
   Store,
   ChevronRight,
-  Settings
+  Settings,
+  LogOut
 } from 'lucide-react';
 
 // --- KONFIGURASI SUPABASE ---
@@ -33,7 +35,16 @@ const supabase = (supabaseUrl && supabaseAnonKey)
   : null;
 const SUPABASE_ROW_ID = 'nexpos_main_workspace';
 
-// --- HELPER FORMAT TANGGAL & WAKTU ---
+// --- HELPER UMUM ---
+const safeParse = (key, fallback) => {
+  try {
+    const saved = localStorage.getItem(key);
+    return saved ? JSON.parse(saved) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
 const getFormattedDate = (d = new Date()) => {
   const day = String(d.getDate()).padStart(2, '0');
   const month = String(d.getMonth() + 1).padStart(2, '0');
@@ -64,6 +75,14 @@ const fileToBase64 = (file) => {
     reader.onload = () => resolve(reader.result);
     reader.onerror = (error) => reject(error);
   });
+};
+
+const mapAuthError = (msg = '') => {
+  const lower = msg.toLowerCase();
+  if (lower.includes('invalid login credentials')) return 'Email atau password salah.';
+  if (lower.includes('email not confirmed')) return 'Akun belum dikonfirmasi. Aktifkan "Auto Confirm User" di Supabase Auth.';
+  if (lower.includes('too many requests')) return 'Terlalu banyak percobaan login. Tunggu beberapa saat lalu coba lagi.';
+  return msg || 'Gagal masuk. Periksa koneksi internet dan akun Anda.';
 };
 
 const INITIAL_OUTLETS = [
@@ -104,16 +123,31 @@ const INITIAL_PRODUCTS = [
   }
 ];
 
-export default function App() {
-  const [outlets, setOutlets] = useState(() => {
-    const saved = localStorage.getItem('nexpos_outlets');
-    return saved ? JSON.parse(saved) : INITIAL_OUTLETS;
-  });
+const normalizeCloudPayload = (data = {}) => ({
+  outlets: Array.isArray(data.outlets) && data.outlets.length > 0 ? data.outlets : INITIAL_OUTLETS,
+  categories_map: data.categories_map && typeof data.categories_map === 'object' ? data.categories_map : { out_1: INITIAL_CATEGORIES },
+  products_map: data.products_map && typeof data.products_map === 'object' ? data.products_map : { out_1: INITIAL_PRODUCTS },
+  ingredients_map: data.ingredients_map && typeof data.ingredients_map === 'object' ? data.ingredients_map : { out_1: INITIAL_INGREDIENTS },
+  restock_logs_map: data.restock_logs_map && typeof data.restock_logs_map === 'object' ? data.restock_logs_map : { out_1: [] },
+  active_shifts_map: data.active_shifts_map && typeof data.active_shifts_map === 'object' ? data.active_shifts_map : {},
+  shift_history_map: data.shift_history_map && typeof data.shift_history_map === 'object' ? data.shift_history_map : { out_1: [] },
+  transactions_map: data.transactions_map && typeof data.transactions_map === 'object' ? data.transactions_map : { out_1: [] },
+  expenses_map: data.expenses_map && typeof data.expenses_map === 'object' ? data.expenses_map : { out_1: [] }
+});
 
-  const [activeOutletId, setActiveOutletId] = useState(() => {
-    const saved = localStorage.getItem('nexpos_active_outlet_id');
-    return saved ? JSON.parse(saved) : 'out_1';
-  });
+export default function App() {
+  // --- AUTH STATE ---
+  const [session, setSession] = useState(null);
+  const [authChecking, setAuthChecking] = useState(Boolean(supabase));
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+
+  // --- APP DATA STATE ---
+  const [outlets, setOutlets] = useState(() => safeParse('nexpos_outlets', INITIAL_OUTLETS));
+  const [activeOutletId, setActiveOutletId] = useState(() => safeParse('nexpos_active_outlet_id', 'out_1'));
 
   const [isOutletModalOpen, setIsOutletModalOpen] = useState(false);
   const [isManageOutletsModalOpen, setIsManageOutletsModalOpen] = useState(false);
@@ -126,74 +160,100 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState('pos');
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
 
-  const [categoriesMap, setCategoriesMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_categories_map');
-    return saved ? JSON.parse(saved) : { out_1: INITIAL_CATEGORIES };
-  });
-
-  const [productsMap, setProductsMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_products_map');
-    return saved ? JSON.parse(saved) : { out_1: INITIAL_PRODUCTS };
-  });
-
-  const [ingredientsMap, setIngredientsMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_ingredients_map');
-    return saved ? JSON.parse(saved) : { out_1: INITIAL_INGREDIENTS };
-  });
-
-  const [restockLogsMap, setRestockLogsMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_restock_logs_map');
-    return saved ? JSON.parse(saved) : { out_1: [] };
-  });
-
-  const [activeShiftsMap, setActiveShiftsMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_active_shifts_map');
-    return saved ? JSON.parse(saved) : {};
-  });
-
-  const [shiftHistoryMap, setShiftHistoryMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_shift_history_map');
-    return saved ? JSON.parse(saved) : { out_1: [] };
-  });
-
-  const [transactionsMap, setTransactionsMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_transactions_map');
-    return saved ? JSON.parse(saved) : { out_1: [] };
-  });
-
-  const [expensesMap, setExpensesMap] = useState(() => {
-    const saved = localStorage.getItem('nexpos_expenses_map');
-    return saved ? JSON.parse(saved) : { out_1: [] };
-  });
+  const [categoriesMap, setCategoriesMap] = useState(() => safeParse('nexpos_categories_map', { out_1: INITIAL_CATEGORIES }));
+  const [productsMap, setProductsMap] = useState(() => safeParse('nexpos_products_map', { out_1: INITIAL_PRODUCTS }));
+  const [ingredientsMap, setIngredientsMap] = useState(() => safeParse('nexpos_ingredients_map', { out_1: INITIAL_INGREDIENTS }));
+  const [restockLogsMap, setRestockLogsMap] = useState(() => safeParse('nexpos_restock_logs_map', { out_1: [] }));
+  const [activeShiftsMap, setActiveShiftsMap] = useState(() => safeParse('nexpos_active_shifts_map', {}));
+  const [shiftHistoryMap, setShiftHistoryMap] = useState(() => safeParse('nexpos_shift_history_map', { out_1: [] }));
+  const [transactionsMap, setTransactionsMap] = useState(() => safeParse('nexpos_transactions_map', { out_1: [] }));
+  const [expensesMap, setExpensesMap] = useState(() => safeParse('nexpos_expenses_map', { out_1: [] }));
 
   const [syncStatus, setSyncStatus] = useState(supabase ? 'Menghubungkan...' : 'Lokal (Tanpa .env)');
-  const isHydratingFromCloudRef = useRef(false);
   const hasHydratedOnceRef = useRef(false);
+  const lastCloudSnapshotRef = useRef('');
+  const latestPayloadRef = useRef(null);
 
+  latestPayloadRef.current = normalizeCloudPayload({
+    outlets,
+    categories_map: categoriesMap,
+    products_map: productsMap,
+    ingredients_map: ingredientsMap,
+    restock_logs_map: restockLogsMap,
+    active_shifts_map: activeShiftsMap,
+    shift_history_map: shiftHistoryMap,
+    transactions_map: transactionsMap,
+    expenses_map: expensesMap
+  });
+
+  // --- CEK SESI LOGIN SAAT PERTAMA DIBUKA ---
+  useEffect(() => {
+    if (!supabase) {
+      setAuthChecking(false);
+      return;
+    }
+
+    let mounted = true;
+    supabase.auth.getSession()
+      .then(({ data, error }) => {
+        if (!mounted) return;
+        if (error) {
+          setSession(null);
+        } else {
+          setSession(data?.session ?? null);
+        }
+        setAuthChecking(false);
+      })
+      .catch(() => {
+        if (!mounted) return;
+        setSession(null);
+        setAuthChecking(false);
+      });
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!mounted) return;
+      setSession(nextSession ?? null);
+      setAuthChecking(false);
+    });
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  // --- APPLY DATA DARI SUPABASE ---
   const applyRemoteRow = (row) => {
     if (!row) return;
-    isHydratingFromCloudRef.current = true;
-    if (Array.isArray(row.outlets) && row.outlets.length > 0) setOutlets(row.outlets);
-    if (row.active_outlet_id) setActiveOutletId(row.active_outlet_id);
-    if (row.categories_map) setCategoriesMap(row.categories_map);
-    if (row.products_map) setProductsMap(row.products_map);
-    if (row.ingredients_map) setIngredientsMap(row.ingredients_map);
-    if (row.restock_logs_map) setRestockLogsMap(row.restock_logs_map);
-    if (row.active_shifts_map) setActiveShiftsMap(row.active_shifts_map);
-    if (row.shift_history_map) setShiftHistoryMap(row.shift_history_map);
-    if (row.transactions_map) setTransactionsMap(row.transactions_map);
-    if (row.expenses_map) setExpensesMap(row.expenses_map);
+    const normalized = normalizeCloudPayload(row);
+    lastCloudSnapshotRef.current = JSON.stringify(normalized);
+    hasHydratedOnceRef.current = true;
+
+    setOutlets(normalized.outlets);
+    setActiveOutletId((prev) =>
+      normalized.outlets.some((o) => o.id === prev) ? prev : normalized.outlets[0].id
+    );
+    setCategoriesMap(normalized.categories_map);
+    setProductsMap(normalized.products_map);
+    setIngredientsMap(normalized.ingredients_map);
+    setRestockLogsMap(normalized.restock_logs_map);
+    setActiveShiftsMap(normalized.active_shifts_map);
+    setShiftHistoryMap(normalized.shift_history_map);
+    setTransactionsMap(normalized.transactions_map);
+    setExpensesMap(normalized.expenses_map);
     setSyncStatus('Tersinkron Cloud');
-    setTimeout(() => {
-      isHydratingFromCloudRef.current = false;
-      hasHydratedOnceRef.current = true;
-    }, 100);
   };
 
+  // --- LOAD & REALTIME SETELAH LOGIN ---
   useEffect(() => {
-    if (!supabase) return;
+    if (!supabase || !session?.user?.id) {
+      hasHydratedOnceRef.current = false;
+      return;
+    }
 
     let active = true;
+    hasHydratedOnceRef.current = false;
+
     const loadFromSupabase = async () => {
       setSyncStatus('Menyinkronkan...');
       const { data, error } = await supabase
@@ -205,37 +265,37 @@ export default function App() {
       if (!active) return;
       if (error) {
         setSyncStatus('Fallback Lokal');
-        hasHydratedOnceRef.current = true;
         return;
       }
 
       if (data) {
         applyRemoteRow(data);
       } else {
-        const seedPayload = {
-          id: SUPABASE_ROW_ID,
-          outlets,
-          active_outlet_id: activeOutletId,
-          categories_map: categoriesMap,
-          products_map: productsMap,
-          ingredients_map: ingredientsMap,
-          restock_logs_map: restockLogsMap,
-          active_shifts_map: activeShiftsMap,
-          shift_history_map: shiftHistoryMap,
-          transactions_map: transactionsMap,
-          expenses_map: expensesMap,
-          updated_at: new Date().toISOString()
-        };
-        await supabase.from('nexpos_store_state').upsert(seedPayload);
-        setSyncStatus('Tersinkron Cloud');
+        const seed = latestPayloadRef.current || normalizeCloudPayload({});
+        const { error: upsertErr } = await supabase
+          .from('nexpos_store_state')
+          .upsert({
+            id: SUPABASE_ROW_ID,
+            ...seed,
+            active_outlet_id: seed.outlets[0]?.id || 'out_1',
+            updated_at: new Date().toISOString()
+          });
+
+        if (!active) return;
+        if (upsertErr) {
+          setSyncStatus('Fallback Lokal');
+          return;
+        }
+        lastCloudSnapshotRef.current = JSON.stringify(seed);
         hasHydratedOnceRef.current = true;
+        setSyncStatus('Tersinkron Cloud');
       }
     };
 
     loadFromSupabase();
 
     const channel = supabase
-      .channel('nexpos_store_state_channel')
+      .channel(`nexpos_store_state_${session.user.id}`)
       .on(
         'postgres_changes',
         {
@@ -254,11 +314,16 @@ export default function App() {
       active = false;
       supabase.removeChannel(channel);
     };
-  }, []);
+  }, [session?.user?.id]);
 
+  // --- SIMPAN OUTLET AKTIF LOKAL PER PERANGKAT ---
+  useEffect(() => {
+    localStorage.setItem('nexpos_active_outlet_id', JSON.stringify(activeOutletId));
+  }, [activeOutletId]);
+
+  // --- SIMPAN LOKAL & PUSH KE SUPABASE ---
   useEffect(() => {
     localStorage.setItem('nexpos_outlets', JSON.stringify(outlets));
-    localStorage.setItem('nexpos_active_outlet_id', JSON.stringify(activeOutletId));
     localStorage.setItem('nexpos_categories_map', JSON.stringify(categoriesMap));
     localStorage.setItem('nexpos_products_map', JSON.stringify(productsMap));
     localStorage.setItem('nexpos_ingredients_map', JSON.stringify(ingredientsMap));
@@ -268,7 +333,21 @@ export default function App() {
     localStorage.setItem('nexpos_transactions_map', JSON.stringify(transactionsMap));
     localStorage.setItem('nexpos_expenses_map', JSON.stringify(expensesMap));
 
-    if (!supabase || isHydratingFromCloudRef.current || !hasHydratedOnceRef.current) return;
+    if (!supabase || !session?.user?.id || !hasHydratedOnceRef.current) return;
+
+    const payload = normalizeCloudPayload({
+      outlets,
+      categories_map: categoriesMap,
+      products_map: productsMap,
+      ingredients_map: ingredientsMap,
+      restock_logs_map: restockLogsMap,
+      active_shifts_map: activeShiftsMap,
+      shift_history_map: shiftHistoryMap,
+      transactions_map: transactionsMap,
+      expenses_map: expensesMap
+    });
+    const currentSnapshot = JSON.stringify(payload);
+    if (currentSnapshot === lastCloudSnapshotRef.current) return;
 
     const timer = setTimeout(async () => {
       setSyncStatus('Menyimpan...');
@@ -276,26 +355,23 @@ export default function App() {
         .from('nexpos_store_state')
         .upsert({
           id: SUPABASE_ROW_ID,
-          outlets,
-          active_outlet_id: activeOutletId,
-          categories_map: categoriesMap,
-          products_map: productsMap,
-          ingredients_map: ingredientsMap,
-          restock_logs_map: restockLogsMap,
-          active_shifts_map: activeShiftsMap,
-          shift_history_map: shiftHistoryMap,
-          transactions_map: transactionsMap,
-          expenses_map: expensesMap,
+          ...payload,
+          active_outlet_id: payload.outlets[0]?.id || 'out_1',
           updated_at: new Date().toISOString()
         });
 
-      setSyncStatus(error ? 'Fallback Lokal' : 'Tersinkron Cloud');
+      if (error) {
+        setSyncStatus('Fallback Lokal');
+      } else {
+        lastCloudSnapshotRef.current = currentSnapshot;
+        setSyncStatus('Tersinkron Cloud');
+      }
     }, 450);
 
     return () => clearTimeout(timer);
   }, [
+    session?.user?.id,
     outlets,
-    activeOutletId,
     categoriesMap,
     productsMap,
     ingredientsMap,
@@ -306,7 +382,52 @@ export default function App() {
     expensesMap
   ]);
 
-  const currentOutletObj = outlets.find(o => o.id === activeOutletId) || outlets[0] || { id: 'out_1', name: 'Outlet Utama' };
+  // --- FUNGSI LOGIN / LOGOUT ---
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    if (!supabase) {
+      setAuthError('Konfigurasi Supabase (.env / Netlify Environment Variables) belum terpasang.');
+      return;
+    }
+
+    const email = loginEmail.trim();
+    if (!email || !loginPassword) {
+      setAuthError('Email dan password wajib diisi.');
+      return;
+    }
+
+    setAuthError('');
+    setIsLoggingIn(true);
+    const { error } = await supabase.auth.signInWithPassword({
+      email,
+      password: loginPassword
+    });
+    setIsLoggingIn(false);
+
+    if (error) {
+      setAuthError(mapAuthError(error.message));
+      return;
+    }
+    setLoginPassword('');
+  };
+
+  const handleLogout = async () => {
+    if (!confirm('Keluar dari akun NEXPOS di perangkat ini?')) return;
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    hasHydratedOnceRef.current = false;
+    lastCloudSnapshotRef.current = '';
+    setSession(null);
+    setActiveRole('cashier');
+    setCurrentTab('pos');
+    setCart([]);
+    setIsMobileCartOpen(false);
+    setAuthError('');
+  };
+
+  // --- DATA AKTIF PER OUTLET ---
+  const currentOutletObj = outlets.find((o) => o.id === activeOutletId) || outlets[0] || { id: 'out_1', name: 'Outlet Utama' };
 
   const categories = categoriesMap[activeOutletId] || ['Semua', 'Makanan', 'Minuman'];
   const products = productsMap[activeOutletId] || [];
@@ -317,21 +438,53 @@ export default function App() {
   const transactions = transactionsMap[activeOutletId] || [];
   const expenses = expensesMap[activeOutletId] || [];
 
-  const [cashierNotes, setCashierNotes] = useState(() => {
-    return currentShift ? (currentShift.cashierNotes || '') : '';
-  });
+  const [cashierNotes, setCashierNotes] = useState(() => (currentShift ? (currentShift.cashierNotes || '') : ''));
 
   useEffect(() => {
     setCashierNotes(currentShift ? (currentShift.cashierNotes || '') : '');
   }, [activeOutletId, activeShiftsMap]);
 
-  const setCategories = (newVal) => setCategoriesMap({ ...categoriesMap, [activeOutletId]: typeof newVal === 'function' ? newVal(categories) : newVal });
-  const setProducts = (newVal) => setProductsMap({ ...productsMap, [activeOutletId]: typeof newVal === 'function' ? newVal(products) : newVal });
-  const setIngredients = (newVal) => setIngredientsMap({ ...ingredientsMap, [activeOutletId]: typeof newVal === 'function' ? newVal(ingredients) : newVal });
-  const setRestockLogs = (newVal) => setRestockLogsMap({ ...restockLogsMap, [activeOutletId]: typeof newVal === 'function' ? newVal(restockLogs) : newVal });
-  const setShiftHistory = (newVal) => setShiftHistoryMap({ ...shiftHistoryMap, [activeOutletId]: typeof newVal === 'function' ? newVal(shiftHistory) : newVal });
-  const setTransactions = (newVal) => setTransactionsMap({ ...transactionsMap, [activeOutletId]: typeof newVal === 'function' ? newVal(transactions) : newVal });
-  const setExpenses = (newVal) => setExpensesMap({ ...expensesMap, [activeOutletId]: typeof newVal === 'function' ? newVal(expenses) : newVal });
+  const setCategories = (newVal) =>
+    setCategoriesMap((prev) => {
+      const curr = prev[activeOutletId] || ['Semua', 'Makanan', 'Minuman'];
+      return { ...prev, [activeOutletId]: typeof newVal === 'function' ? newVal(curr) : newVal };
+    });
+
+  const setProducts = (newVal) =>
+    setProductsMap((prev) => {
+      const curr = prev[activeOutletId] || [];
+      return { ...prev, [activeOutletId]: typeof newVal === 'function' ? newVal(curr) : newVal };
+    });
+
+  const setIngredients = (newVal) =>
+    setIngredientsMap((prev) => {
+      const curr = prev[activeOutletId] || [];
+      return { ...prev, [activeOutletId]: typeof newVal === 'function' ? newVal(curr) : newVal };
+    });
+
+  const setRestockLogs = (newVal) =>
+    setRestockLogsMap((prev) => {
+      const curr = prev[activeOutletId] || [];
+      return { ...prev, [activeOutletId]: typeof newVal === 'function' ? newVal(curr) : newVal };
+    });
+
+  const setShiftHistory = (newVal) =>
+    setShiftHistoryMap((prev) => {
+      const curr = prev[activeOutletId] || [];
+      return { ...prev, [activeOutletId]: typeof newVal === 'function' ? newVal(curr) : newVal };
+    });
+
+  const setTransactions = (newVal) =>
+    setTransactionsMap((prev) => {
+      const curr = prev[activeOutletId] || [];
+      return { ...prev, [activeOutletId]: typeof newVal === 'function' ? newVal(curr) : newVal };
+    });
+
+  const setExpenses = (newVal) =>
+    setExpensesMap((prev) => {
+      const curr = prev[activeOutletId] || [];
+      return { ...prev, [activeOutletId]: typeof newVal === 'function' ? newVal(curr) : newVal };
+    });
 
   const [selectedCategory, setSelectedCategory] = useState('Semua');
   const [orderType, setOrderType] = useState('dineIn');
@@ -373,11 +526,107 @@ export default function App() {
   const [reportDate, setReportDate] = useState(getFormattedDate());
   const [reportMonth, setReportMonth] = useState(getFormattedMonth());
 
+  // --- LOADING SESI ---
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-4 space-y-3 font-sans">
+        <div className="w-8 h-8 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
+        <p className="text-xs text-slate-400">Memeriksa sesi login NEXPOS...</p>
+      </div>
+    );
+  }
+
+  // --- HALAMAN LOGIN ---
+  if (!session) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4 font-sans">
+        <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl space-y-5">
+          <div className="flex flex-col items-center text-center space-y-2">
+            <div className="bg-amber-500 p-3 rounded-xl text-slate-900 shadow-lg">
+              <Coffee className="w-7 h-7" />
+            </div>
+            <h1 className="text-xl font-extrabold tracking-tight text-white">NEXPOS</h1>
+            <p className="text-xs text-slate-400">
+              Masuk untuk mengakses kasir, absensi shift, stok, dan laporan cloud.
+            </p>
+          </div>
+
+          {!supabase && (
+            <div className="bg-rose-500/10 border border-rose-500/40 text-rose-300 text-xs rounded-xl p-3 flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Environment variable <strong>VITE_SUPABASE_URL</strong> dan <strong>VITE_SUPABASE_ANON_KEY</strong> belum ditemukan di build ini.
+              </span>
+            </div>
+          )}
+
+          {authError && (
+            <div className="bg-rose-500/10 border border-rose-500/40 text-rose-300 text-xs rounded-xl p-3">
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={handleLogin} className="space-y-3.5 text-xs">
+            <div className="space-y-1">
+              <label className="block text-slate-300 font-semibold">Email</label>
+              <input
+                type="email"
+                required
+                autoComplete="email"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                placeholder="kasir@toko.com"
+                className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-slate-300 font-semibold">Password</label>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="Masukkan password"
+                  className="w-full px-3 py-2.5 pr-10 rounded-xl bg-slate-950 border border-slate-700 text-white placeholder-slate-500 outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200"
+                  aria-label="Tampilkan password"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isLoggingIn || !supabase}
+              className="w-full bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold py-3 rounded-xl transition flex items-center justify-center space-x-2"
+            >
+              <Lock className="w-4 h-4" />
+              <span>{isLoggingIn ? 'Memproses...' : 'Masuk ke NEXPOS'}</span>
+            </button>
+          </form>
+
+          <p className="text-[11px] text-center text-slate-500 leading-relaxed border-t border-slate-800 pt-3">
+            Akses terkunci. Akun Owner & Kasir dikelola melalui dashboard Supabase Authentication.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // --- HELPER BISNIS ---
   const calculateProductHPP = (recipeList) => {
     if (!recipeList || recipeList.length === 0) return 0;
     let totalHpp = 0;
-    recipeList.forEach(item => {
-      const ing = ingredients.find(i => i.id === item.ingredientId);
+    recipeList.forEach((item) => {
+      const ing = ingredients.find((i) => i.id === item.ingredientId);
       if (ing) {
         totalHpp += (Number(item.qty) || 0) * (Number(ing.costPerUnit) || 0);
       }
@@ -391,20 +640,16 @@ export default function App() {
     if (!name) return;
 
     const newOutletId = 'out_' + Date.now();
-    const newOutletObj = {
-      id: newOutletId,
-      name,
-      createdAt: getFormattedDate()
-    };
+    const newOutletObj = { id: newOutletId, name, createdAt: getFormattedDate() };
 
-    setOutlets([...outlets, newOutletObj]);
-    setCategoriesMap({ ...categoriesMap, [newOutletId]: ['Semua', 'Makanan', 'Minuman'] });
-    setProductsMap({ ...productsMap, [newOutletId]: [] });
-    setIngredientsMap({ ...ingredientsMap, [newOutletId]: [] });
-    setRestockLogsMap({ ...restockLogsMap, [newOutletId]: [] });
-    setShiftHistoryMap({ ...shiftHistoryMap, [newOutletId]: [] });
-    setTransactionsMap({ ...transactionsMap, [newOutletId]: [] });
-    setExpensesMap({ ...expensesMap, [newOutletId]: [] });
+    setOutlets((prev) => [...prev, newOutletObj]);
+    setCategoriesMap((prev) => ({ ...prev, [newOutletId]: ['Semua', 'Makanan', 'Minuman'] }));
+    setProductsMap((prev) => ({ ...prev, [newOutletId]: [] }));
+    setIngredientsMap((prev) => ({ ...prev, [newOutletId]: [] }));
+    setRestockLogsMap((prev) => ({ ...prev, [newOutletId]: [] }));
+    setShiftHistoryMap((prev) => ({ ...prev, [newOutletId]: [] }));
+    setTransactionsMap((prev) => ({ ...prev, [newOutletId]: [] }));
+    setExpensesMap((prev) => ({ ...prev, [newOutletId]: [] }));
 
     setActiveOutletId(newOutletId);
     setIsOutletModalOpen(false);
@@ -419,17 +664,22 @@ export default function App() {
     }
 
     if (confirm(`Apakah Anda yakin ingin menghapus outlet "${outletName}" secara permanen?`)) {
-      const updatedOutlets = outlets.filter(o => o.id !== outletIdToDelete);
+      const updatedOutlets = outlets.filter((o) => o.id !== outletIdToDelete);
       setOutlets(updatedOutlets);
 
-      const copyCat = { ...categoriesMap }; delete copyCat[outletIdToDelete]; setCategoriesMap(copyCat);
-      const copyProd = { ...productsMap }; delete copyProd[outletIdToDelete]; setProductsMap(copyProd);
-      const copyIng = { ...ingredientsMap }; delete copyIng[outletIdToDelete]; setIngredientsMap(copyIng);
-      const copyLog = { ...restockLogsMap }; delete copyLog[outletIdToDelete]; setRestockLogsMap(copyLog);
-      const copyShiftActive = { ...activeShiftsMap }; delete copyShiftActive[outletIdToDelete]; setActiveShiftsMap(copyShiftActive);
-      const copyShiftHist = { ...shiftHistoryMap }; delete copyShiftHist[outletIdToDelete]; setShiftHistoryMap(copyShiftHist);
-      const copyTx = { ...transactionsMap }; delete copyTx[outletIdToDelete]; setTransactionsMap(copyTx);
-      const copyExp = { ...expensesMap }; delete copyExp[outletIdToDelete]; setExpensesMap(copyExp);
+      const stripKey = (setter) => setter((prev) => {
+        const copy = { ...prev };
+        delete copy[outletIdToDelete];
+        return copy;
+      });
+      stripKey(setCategoriesMap);
+      stripKey(setProductsMap);
+      stripKey(setIngredientsMap);
+      stripKey(setRestockLogsMap);
+      stripKey(setActiveShiftsMap);
+      stripKey(setShiftHistoryMap);
+      stripKey(setTransactionsMap);
+      stripKey(setExpensesMap);
 
       if (activeOutletId === outletIdToDelete) {
         setActiveOutletId(updatedOutlets[0].id);
@@ -455,7 +705,7 @@ export default function App() {
     if (product.customGroups && product.customGroups.length > 0) {
       setCustomizingProduct(product);
       const initGroup = {};
-      product.customGroups.forEach(g => {
+      product.customGroups.forEach((g) => {
         if (g.type === 'single' && g.options && g.options.length > 0) {
           initGroup[g.name] = g.options[0];
         } else {
@@ -471,18 +721,18 @@ export default function App() {
   const addToCart = (product, customs = {}, qty = 1) => {
     const unitPrice = (product.prices && (product.prices[orderType] || product.prices.dineIn)) || 0;
     let extraCost = 0;
-    let customSummary = [];
+    const customSummary = [];
 
     if (customs) {
-      Object.keys(customs).forEach(groupName => {
+      Object.keys(customs).forEach((groupName) => {
         const val = customs[groupName];
         if (Array.isArray(val)) {
-          val.forEach(opt => {
-            extraCost += (opt.extraPrice || 0);
+          val.forEach((opt) => {
+            extraCost += opt.extraPrice || 0;
             customSummary.push(opt.name);
           });
         } else if (val && val.name) {
-          extraCost += (val.extraPrice || 0);
+          extraCost += val.extraPrice || 0;
           customSummary.push(val.name);
         }
       });
@@ -492,10 +742,10 @@ export default function App() {
     const itemHpp = calculateProductHPP(product.recipe);
     const cartItemId = product.id + '-' + customSummary.sort().join('-') + '-' + orderType;
 
-    setCart(prev => {
-      const existing = prev.find(item => item.cartItemId === cartItemId);
+    setCart((prev) => {
+      const existing = prev.find((item) => item.cartItemId === cartItemId);
       if (existing) {
-        return prev.map(item => item.cartItemId === cartItemId ? { ...item, qty: item.qty + qty } : item);
+        return prev.map((item) => item.cartItemId === cartItemId ? { ...item, qty: item.qty + qty } : item);
       }
       return [...prev, {
         cartItemId,
@@ -511,7 +761,7 @@ export default function App() {
   };
 
   const updateCartQty = (cartItemId, delta) => {
-    setCart(prev => prev.map(item => {
+    setCart((prev) => prev.map((item) => {
       if (item.cartItemId === cartItemId) {
         const newQty = item.qty + delta;
         return newQty > 0 ? { ...item, qty: newQty } : null;
@@ -542,28 +792,24 @@ export default function App() {
       }
     }
 
-    let updatedIngredients = [...ingredients];
-    cart.forEach(cartItem => {
-      const productRecipe = cartItem.product.recipe || [];
-      productRecipe.forEach(recipeItem => {
-        const consumedQty = (Number(recipeItem.qty) || 0) * cartItem.qty;
-        updatedIngredients = updatedIngredients.map(ing => {
-          if (ing.id === recipeItem.ingredientId) {
-            return { ...ing, stock: Math.max(0, ing.stock - consumedQty) };
-          }
-          return ing;
+    setIngredients((prevIngredients) => {
+      let updated = [...prevIngredients];
+      cart.forEach((cartItem) => {
+        const productRecipe = cartItem.product.recipe || [];
+        productRecipe.forEach((recipeItem) => {
+          const consumedQty = (Number(recipeItem.qty) || 0) * cartItem.qty;
+          updated = updated.map((ing) =>
+            ing.id === recipeItem.ingredientId
+              ? { ...ing, stock: Math.max(0, ing.stock - consumedQty) }
+              : ing
+          );
         });
       });
+      return updated;
     });
-    setIngredients(updatedIngredients);
 
     const totalTransactionHpp = cart.reduce((acc, item) => acc + ((item.hpp || 0) * item.qty), 0);
-
     const now = new Date();
-    const dateStr = getFormattedDate(now);
-    const monthStr = getFormattedMonth(now);
-    const timeStr = getFormattedTime(now);
-
     const queueNum = 'A' + String(transactions.length + 1).padStart(3, '0');
     const cashVal = paymentMethod === 'cash' ? Number(cashGiven) : grandTotal;
     const changeVal = paymentMethod === 'cash' ? (cashVal - grandTotal) : 0;
@@ -574,9 +820,9 @@ export default function App() {
       outletName: currentOutletObj.name,
       queueNum,
       timestamp: now.toISOString(),
-      dateStr,
-      monthStr,
-      timeStr,
+      dateStr: getFormattedDate(now),
+      monthStr: getFormattedMonth(now),
+      timeStr: getFormattedTime(now),
       shiftId: currentShift.id,
       cashierName: currentShift.cashierName,
       customerName: customerName || 'Pelanggan Umum',
@@ -595,7 +841,7 @@ export default function App() {
       status: 'completed'
     };
 
-    setTransactions([newTx, ...transactions]);
+    setTransactions((prev) => [newTx, ...prev]);
     setLastReceipt(newTx);
     setIsCheckoutModalOpen(false);
     setIsMobileCartOpen(false);
@@ -613,13 +859,13 @@ export default function App() {
 
   const handleDeleteTransaction = (txId) => {
     if (confirm('Apakah Anda yakin ingin menghapus permanen transaksi ini dari riwayat?')) {
-      setTransactions(transactions.filter(t => t.id !== txId));
+      setTransactions((prev) => prev.filter((t) => t.id !== txId));
     }
   };
 
   const handleDeleteIngredient = (ingId, ingName) => {
     if (confirm(`Apakah Anda yakin ingin menghapus "${ingName}" dari stok gudang?`)) {
-      setIngredients(ingredients.filter(i => i.id !== ingId));
+      setIngredients((prev) => prev.filter((i) => i.id !== ingId));
     }
   };
 
@@ -629,8 +875,8 @@ export default function App() {
     const title = form.title.value;
     const amount = Number(form.amount.value);
     const category = form.category.value;
-
     const now = new Date();
+
     const newExpense = {
       id: 'EXP-' + Date.now(),
       outletId: activeOutletId,
@@ -644,7 +890,7 @@ export default function App() {
       cashierName: currentShift ? currentShift.cashierName : 'Owner/Admin'
     };
 
-    setExpenses([newExpense, ...expenses]);
+    setExpenses((prev) => [newExpense, ...prev]);
     form.reset();
     alert(`Pengeluaran "${title}" sebesar Rp ${amount.toLocaleString('id-ID')} berhasil dicatat!`);
   };
@@ -668,27 +914,23 @@ export default function App() {
       alert('Masukkan nama grup varian terlebih dahulu!');
       return;
     }
-    const newGroup = {
+    setFormCustomGroups((prev) => [...prev, {
       id: 'cg_' + Date.now(),
       name: newGroupNameInput.trim(),
       type: newGroupTypeInput,
       options: []
-    };
-    setFormCustomGroups([...formCustomGroups, newGroup]);
+    }]);
     setNewGroupNameInput('');
   };
 
   const handleRemoveOptionFromGroup = (groupId, optIndex) => {
-    setFormCustomGroups(formCustomGroups.map(g => {
-      if (g.id === groupId) {
-        return { ...g, options: g.options.filter((_, idx) => idx !== optIndex) };
-      }
-      return g;
-    }));
+    setFormCustomGroups((prev) => prev.map((g) =>
+      g.id === groupId ? { ...g, options: g.options.filter((_, idx) => idx !== optIndex) } : g
+    ));
   };
 
   const handleRemoveGroupFromForm = (groupId) => {
-    setFormCustomGroups(formCustomGroups.filter(g => g.id !== groupId));
+    setFormCustomGroups((prev) => prev.filter((g) => g.id !== groupId));
   };
 
   const handleAddRecipeItem = () => {
@@ -696,7 +938,7 @@ export default function App() {
       alert('Belum ada bahan baku di gudang! Tambahkan bahan baku terlebih dahulu di tab Stok.');
       return;
     }
-    setFormRecipe([...formRecipe, { ingredientId: ingredients[0].id, qty: 1 }]);
+    setFormRecipe((prev) => [...prev, { ingredientId: ingredients[0].id, qty: 1 }]);
   };
 
   const handleSaveProduct = (e) => {
@@ -710,7 +952,7 @@ export default function App() {
     const imageUrl = form.imageUrl.value || 'https://images.unsplash.com/photo-1541167760496-1628856ab772?auto=format&fit=crop&q=80&w=400';
 
     if (editingProduct) {
-      setProducts(products.map(p => p.id === editingProduct.id ? {
+      setProducts((prev) => prev.map((p) => p.id === editingProduct.id ? {
         ...p,
         name: prodName,
         category,
@@ -720,7 +962,7 @@ export default function App() {
         recipe: formRecipe
       } : p));
     } else {
-      const newProd = {
+      setProducts((prev) => [...prev, {
         id: 'prod_' + Date.now(),
         name: prodName,
         category,
@@ -728,12 +970,11 @@ export default function App() {
         prices: { dineIn: priceDineIn, takeaway: priceTakeaway, online: priceOnline },
         customGroups: formCustomGroups,
         recipe: formRecipe
-      };
-      setProducts([...products, newProd]);
+      }]);
     }
 
-    if (!categories.includes(category) && category.trim() !== '') {
-      setCategories([...categories, category]);
+    if (category.trim() !== '' && !categories.includes(category)) {
+      setCategories((prev) => [...prev, category]);
     }
 
     setIsProductModalOpen(false);
@@ -744,21 +985,15 @@ export default function App() {
     e.preventDefault();
     const form = e.target;
     const name = form.ingName.value;
-    const unit = form.ingUnit.value;
-    const stock = Number(form.ingStock.value);
-    const minStock = Number(form.ingMinStock.value);
-    const costPerUnit = Number(form.costPerUnit.value);
-
     const newIng = {
       id: 'ing_' + Date.now(),
       name,
-      unit,
-      stock,
-      minStock,
-      costPerUnit
+      unit: form.ingUnit.value,
+      stock: Number(form.ingStock.value),
+      minStock: Number(form.ingMinStock.value),
+      costPerUnit: Number(form.costPerUnit.value)
     };
-
-    setIngredients([...ingredients, newIng]);
+    setIngredients((prev) => [...prev, newIng]);
     setIsIngredientModalOpen(false);
     form.reset();
     alert(`Bahan Baku "${name}" berhasil ditambahkan!`);
@@ -766,19 +1001,17 @@ export default function App() {
 
   const handleRestockSubmit = (e) => {
     e.preventDefault();
-    const form = e.target;
-    const addAmt = Number(form.addStock.value);
+    const addAmt = Number(e.target.addStock.value);
     const now = new Date();
 
     if (selectedIngredientForRestock && addAmt > 0) {
-      setIngredients(ingredients.map(ing => {
-        if (ing.id === selectedIngredientForRestock.id) {
-          return { ...ing, stock: ing.stock + addAmt };
-        }
-        return ing;
-      }));
+      setIngredients((prev) => prev.map((ing) =>
+        ing.id === selectedIngredientForRestock.id
+          ? { ...ing, stock: ing.stock + addAmt }
+          : ing
+      ));
 
-      const log = {
+      setRestockLogs((prev) => [{
         id: 'LOG-' + Date.now(),
         ingredientName: selectedIngredientForRestock.name,
         amount: addAmt,
@@ -786,8 +1019,7 @@ export default function App() {
         dateStr: getFormattedDate(now),
         timeStr: getFormattedTime(now),
         by: currentShift ? currentShift.cashierName : 'Owner/Admin'
-      };
-      setRestockLogs([log, ...restockLogs]);
+      }, ...prev]);
 
       alert(`Berhasil menambah stok ${selectedIngredientForRestock.name} sebanyak +${addAmt} ${selectedIngredientForRestock.unit}`);
       setIsRestockModalOpen(false);
@@ -797,8 +1029,8 @@ export default function App() {
 
   const generateWhatsAppReport = () => {
     const targetDate = reportFilterType === 'daily' ? reportDate : getFormattedDate();
-    const outletTx = transactions.filter(t => t.dateStr === targetDate && t.status === 'completed');
-    const outletExp = expenses.filter(e => e.dateStr === targetDate);
+    const outletTx = transactions.filter((t) => t.dateStr === targetDate && t.status === 'completed');
+    const outletExp = expenses.filter((e) => e.dateStr === targetDate);
 
     const totalOmset = outletTx.reduce((acc, t) => acc + t.grandTotal, 0);
     const totalHpp = outletTx.reduce((acc, t) => acc + (t.totalHpp || 0), 0);
@@ -806,79 +1038,86 @@ export default function App() {
     const grossProfit = totalOmset - totalHpp;
     const netProfit = grossProfit - totalPengeluaran;
 
-    const cashTotal = outletTx.filter(t => t.paymentMethod === 'cash').reduce((a, b) => a + b.grandTotal, 0);
-    const qrisTotal = outletTx.filter(t => t.paymentMethod === 'qris').reduce((a, b) => a + b.grandTotal, 0);
-    const debitTotal = outletTx.filter(t => t.paymentMethod === 'debit').reduce((a, b) => a + b.grandTotal, 0);
+    const cashTotal = outletTx.filter((t) => t.paymentMethod === 'cash').reduce((a, b) => a + b.grandTotal, 0);
+    const qrisTotal = outletTx.filter((t) => t.paymentMethod === 'qris').reduce((a, b) => a + b.grandTotal, 0);
+    const debitTotal = outletTx.filter((t) => t.paymentMethod === 'debit').reduce((a, b) => a + b.grandTotal, 0);
 
-    let txDetailsText = "";
+    let txDetailsText = '';
     outletTx.forEach((tx, idx) => {
-      const itemsSummary = tx.items.map(i => `${i.qty}x ${i.product.name} (${i.customsSummary || 'Standar'})`).join(', ');
+      const itemsSummary = tx.items.map((i) => `${i.qty}x ${i.product.name} (${i.customsSummary || 'Standar'})`).join(', ');
       txDetailsText += `\n${idx + 1}. [${tx.queueNum}] ${tx.customerName} - Rp ${tx.grandTotal.toLocaleString('id-ID')} (${tx.paymentMethod.toUpperCase()})\n   Item: ${itemsSummary}`;
     });
 
-    let expDetailsText = "";
+    let expDetailsText = '';
     if (outletExp.length === 0) {
-      expDetailsText = "\n(Tidak ada pengeluaran)";
+      expDetailsText = '\n(Tidak ada pengeluaran)';
     } else {
       outletExp.forEach((exp, idx) => {
         expDetailsText += `\n${idx + 1}. ${exp.title} - Rp ${exp.amount.toLocaleString('id-ID')} (${exp.category})`;
       });
     }
 
-    let stockDetailsText = "";
+    let stockDetailsText = '';
     if (ingredients.length === 0) {
-      stockDetailsText = "\n(Belum ada data bahan baku)";
+      stockDetailsText = '\n(Belum ada data bahan baku)';
     } else {
       ingredients.forEach((ing, idx) => {
         const isLow = ing.stock <= ing.minStock;
-        stockDetailsText += `\n${idx + 1}. ${ing.name}: ${ing.stock.toLocaleString('id-ID')} ${ing.unit}${isLow ? ' ⚠️ (STOK MENIPIS)' : ''}`;
+        stockDetailsText += `\n${idx + 1}. ${ing.name}: ${ing.stock.toLocaleString('id-ID')} ${ing.unit}${isLow ? ' (STOK MENIPIS)' : ''}`;
       });
     }
 
     const notesText = currentShift?.cashierNotes || cashierNotes || '-';
 
-    const message = `*REKAP LAPORAN KEUANGAN & HPP NEXPOS* ☕
+    const message = `*REKAP LAPORAN KEUANGAN & HPP NEXPOS*
 ----------------------------------
-📍 *OUTLET:* ${currentOutletObj.name.toUpperCase()}
-📅 *Tanggal:* ${getDisplayDate(targetDate)}
-👤 *Kasir:* ${currentShift ? currentShift.cashierName : 'Shift Ditutup'}
+*OUTLET:* ${currentOutletObj.name.toUpperCase()}
+*Tanggal:* ${getDisplayDate(targetDate)}
+*Kasir:* ${currentShift ? currentShift.cashierName : 'Shift Ditutup'}
 
-📝 *CATATAN KASIR:*
+*CATATAN KASIR:*
 ${notesText}
 
-💰 *RINGKASAN LABA / RUGI*
+*RINGKASAN LABA / RUGI*
 • *Total Omset (Penjualan):* Rp ${totalOmset.toLocaleString('id-ID')}
 • *Total HPP (Modal Bahan):* Rp ${totalHpp.toLocaleString('id-ID')}
 • *Laba Kotor (Gross Profit):* Rp ${grossProfit.toLocaleString('id-ID')}
 • *Total Pengeluaran Ops:* Rp ${totalPengeluaran.toLocaleString('id-ID')}
 ----------------------------------
-📈 *KEUNTUNGAN BERSIH (NET):* Rp ${netProfit.toLocaleString('id-ID')}
+*KEUNTUNGAN BERSIH (NET):* Rp ${netProfit.toLocaleString('id-ID')}
 
-💳 *METODE PEMBAYARAN*
+*METODE PEMBAYARAN*
 • Tunai: Rp ${cashTotal.toLocaleString('id-ID')}
 • QRIS: Rp ${qrisTotal.toLocaleString('id-ID')}
 • Debit: Rp ${debitTotal.toLocaleString('id-ID')}
 
-💸 *PENGELUARAN OPERASIONAL:*${expDetailsText}
+*PENGELUARAN OPERASIONAL:*${expDetailsText}
 
-📦 *SISA STOK GUDANG:*${stockDetailsText}
+*SISA STOK GUDANG:*${stockDetailsText}
 
-📊 *DETIL TRANSAKSI (${outletTx.length} Pesanan):*${txDetailsText || '\n(Belum ada transaksi)'}
+*DETIL TRANSAKSI (${outletTx.length} Pesanan):*${txDetailsText || '\n(Belum ada transaksi)'}
 ----------------------------------
 _Laporan Otomatis Real-time NEXPOS F&B_`;
 
     window.open(`https://wa.me/?text=${encodeURIComponent(message)}`, '_blank');
   };
 
-  const filteredProducts = products.filter(p => {
+  const filteredProducts = products.filter((p) => {
     const matchCat = selectedCategory === 'Semua' || p.category === selectedCategory;
     const matchSearch = p.name.toLowerCase().includes(productSearch.toLowerCase());
     return matchCat && matchSearch;
   });
 
-  const filteredIngredients = ingredients.filter(ing =>
+  const filteredIngredients = ingredients.filter((ing) =>
     ing.name.toLowerCase().includes(stockSearch.toLowerCase())
   );
+
+  const syncDotClass =
+    syncStatus === 'Tersinkron Cloud'
+      ? 'bg-emerald-400'
+      : syncStatus === 'Menyimpan...' || syncStatus === 'Menghubungkan...' || syncStatus === 'Menyinkronkan...'
+        ? 'bg-amber-400'
+        : 'bg-rose-400';
 
   const CartContent = () => (
     <div className="flex flex-col h-full">
@@ -908,7 +1147,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         {cart.length === 0 ? (
           <div className="text-center text-slate-400 py-10 text-xs">Belum ada item dipilih</div>
         ) : (
-          cart.map(item => (
+          cart.map((item) => (
             <div key={item.cartItemId} className="p-2.5 bg-slate-50 rounded-xl border text-xs space-y-1">
               <div className="flex justify-between font-bold text-slate-800">
                 <span>{item.product.name}</span>
@@ -948,28 +1187,32 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
     <div className="min-h-screen bg-slate-100 text-slate-800 flex flex-col font-sans pb-16 md:pb-0">
 
       {/* NAVBAR TOP */}
-      <header className="bg-slate-900 text-white px-3 sm:px-4 py-2.5 shadow-md flex items-center justify-between sticky top-0 z-30">
-        <div className="flex items-center space-x-2 sm:space-x-3">
-          <div className="bg-amber-500 p-1.5 sm:p-2 rounded-lg text-slate-900 font-extrabold flex items-center text-xs sm:text-sm">
-            <Coffee className="w-4 h-4 sm:w-5 sm:h-5 mr-1"/>
+      <header className="bg-slate-900 text-white px-3 sm:px-4 py-2.5 shadow-md flex items-center justify-between sticky top-0 z-30 gap-2">
+        <div className="flex items-center space-x-2 sm:space-x-3 min-w-0">
+          <div className="bg-amber-500 p-1.5 sm:p-2 rounded-lg text-slate-900 font-extrabold flex items-center text-xs sm:text-sm shrink-0">
+            <Coffee className="w-4 h-4 sm:w-5 sm:h-5 mr-1" />
             <span>NEXPOS</span>
           </div>
 
-          <span className="hidden sm:inline-block text-[10px] px-2 py-0.5 rounded bg-slate-800 text-amber-400 border border-slate-700 font-semibold">
-            {syncStatus}
+          <span
+            title={syncStatus}
+            className="flex items-center space-x-1.5 text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-200 border border-slate-700 font-semibold shrink-0"
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${syncDotClass}`} />
+            <span className="hidden sm:inline">{syncStatus}</span>
           </span>
 
-          <div className="relative flex items-center bg-slate-800 rounded-lg border border-slate-700 px-2 py-1">
-            <Store className="w-3.5 h-3.5 text-amber-400 mr-1"/>
+          <div className="relative flex items-center bg-slate-800 rounded-lg border border-slate-700 px-2 py-1 min-w-0">
+            <Store className="w-3.5 h-3.5 text-amber-400 mr-1 shrink-0" />
             <select
               value={activeOutletId}
               onChange={(e) => {
                 setActiveOutletId(e.target.value);
                 setCart([]);
               }}
-              className="bg-transparent text-[11px] sm:text-xs font-bold text-slate-200 outline-none cursor-pointer pr-1"
+              className="bg-transparent text-[11px] sm:text-xs font-bold text-slate-200 outline-none cursor-pointer pr-1 max-w-[110px] sm:max-w-[160px]"
             >
-              {outlets.map(o => (
+              {outlets.map((o) => (
                 <option key={o.id} value={o.id} className="bg-slate-900 text-white">
                   {o.name}
                 </option>
@@ -978,57 +1221,69 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           </div>
 
           {activeRole === 'owner' && (
-            <div className="flex space-x-1">
+            <div className="hidden sm:flex space-x-1">
               <button
                 onClick={() => setIsOutletModalOpen(true)}
                 className="flex items-center bg-amber-500 hover:bg-amber-400 text-slate-900 font-bold text-[10px] sm:text-xs px-2 py-1 rounded-lg transition"
               >
-                <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5 mr-0.5 sm:mr-1"/>
-                <span>+ Outlet</span>
+                <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5 mr-0.5 sm:mr-1" />
+                <span>Outlet</span>
               </button>
               <button
                 onClick={() => setIsManageOutletsModalOpen(true)}
                 className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700"
                 title="Kelola & Hapus Outlet"
               >
-                <Settings className="w-3.5 h-3.5"/>
+                <Settings className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
         </div>
 
         <div className="hidden md:flex items-center space-x-1 sm:space-x-2">
-          <button onClick={() => setCurrentTab('pos')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'pos' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><ShoppingBag className="w-4 h-4 mr-1"/>Kasir</button>
-          <button onClick={() => setCurrentTab('shift')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'shift' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Clock className="w-4 h-4 mr-1"/>Shift</button>
-          <button onClick={() => setCurrentTab('stock')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'stock' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><PackageCheck className="w-4 h-4 mr-1"/>Stok</button>
-          <button onClick={() => setCurrentTab('expenses')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'expenses' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Receipt className="w-4 h-4 mr-1"/>Pengeluaran</button>
+          <button onClick={() => setCurrentTab('pos')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'pos' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><ShoppingBag className="w-4 h-4 mr-1" />Kasir</button>
+          <button onClick={() => setCurrentTab('shift')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'shift' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Clock className="w-4 h-4 mr-1" />Shift</button>
+          <button onClick={() => setCurrentTab('stock')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'stock' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><PackageCheck className="w-4 h-4 mr-1" />Stok</button>
+          <button onClick={() => setCurrentTab('expenses')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'expenses' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Receipt className="w-4 h-4 mr-1" />Pengeluaran</button>
           {activeRole === 'owner' && (
             <>
-              <button onClick={() => setCurrentTab('products')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'products' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Layers className="w-4 h-4 mr-1"/>Menu & HPP</button>
-              <button onClick={() => setCurrentTab('reports')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'reports' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><TrendingUp className="w-4 h-4 mr-1"/>Laporan</button>
+              <button onClick={() => setCurrentTab('products')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'products' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Layers className="w-4 h-4 mr-1" />Menu & HPP</button>
+              <button onClick={() => setCurrentTab('reports')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'reports' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><TrendingUp className="w-4 h-4 mr-1" />Laporan</button>
             </>
           )}
-          <button onClick={() => setCurrentTab('history')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'history' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Receipt className="w-4 h-4 mr-1"/>Riwayat</button>
+          <button onClick={() => setCurrentTab('history')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center ${currentTab === 'history' ? 'bg-amber-500 text-slate-900 font-bold' : 'text-slate-300 hover:bg-slate-800'}`}><Receipt className="w-4 h-4 mr-1" />Riwayat</button>
         </div>
 
-        <div>
+        <div className="flex items-center space-x-1.5 shrink-0">
+          <span className="hidden xl:inline text-[10px] text-slate-400 max-w-[140px] truncate" title={session.user.email}>
+            {session.user.email}
+          </span>
+
           {activeRole === 'cashier' ? (
             <button
               onClick={() => { setPinPurpose('switch_owner'); setIsPinModalOpen(true); }}
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] sm:text-xs px-2.5 py-1 sm:py-1.5 rounded-lg border border-slate-700 flex items-center font-medium"
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] sm:text-xs px-2 sm:px-2.5 py-1.5 rounded-lg border border-slate-700 flex items-center font-medium"
             >
-              <Lock className="w-3 h-3 mr-1 text-amber-400"/>
-              Mode Kasir
+              <Lock className="w-3 h-3 mr-1 text-amber-400" />
+              <span className="hidden sm:inline">Mode </span>Kasir
             </button>
           ) : (
             <button
               onClick={() => setActiveRole('cashier')}
-              className="bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] sm:text-xs px-2.5 py-1 sm:py-1.5 rounded-lg flex items-center font-bold"
+              className="bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] sm:text-xs px-2 sm:px-2.5 py-1.5 rounded-lg flex items-center font-bold"
             >
-              <Unlock className="w-3 h-3 mr-1"/>
+              <Unlock className="w-3 h-3 mr-1" />
               Owner
             </button>
           )}
+
+          <button
+            onClick={handleLogout}
+            title={`Keluar (${session.user.email})`}
+            className="p-1.5 bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white rounded-lg border border-slate-700 transition"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+          </button>
         </div>
       </header>
 
@@ -1041,7 +1296,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
             <div className="flex-1 flex flex-col overflow-y-auto p-3 sm:p-4 space-y-3 sm:space-y-4 pb-20 md:pb-4">
               <div className="flex flex-col sm:flex-row justify-between gap-2.5 bg-white p-2.5 sm:p-3 rounded-xl border border-slate-200 shadow-sm">
                 <div className="relative flex-1">
-                  <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400"/>
+                  <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
                   <input
                     type="text"
                     placeholder="Cari menu makanan / minuman..."
@@ -1058,7 +1313,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
               </div>
 
               <div className="flex space-x-2 overflow-x-auto pb-1 scrollbar-none">
-                {categories.map(cat => (
+                {categories.map((cat) => (
                   <button
                     key={cat}
                     onClick={() => setSelectedCategory(cat)}
@@ -1071,14 +1326,14 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
 
               {products.length === 0 ? (
                 <div className="bg-white rounded-2xl p-8 text-center space-y-3 border">
-                  <ShoppingBag className="w-10 h-10 mx-auto text-slate-300"/>
+                  <ShoppingBag className="w-10 h-10 mx-auto text-slate-300" />
                   <p className="font-bold text-slate-700 text-sm">Katalog Menu Outlet Ini Masih Kosong</p>
                   <p className="text-xs text-slate-400">Owner dapat membuat menu & resep HPP di tab "Menu & HPP".</p>
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3">
-                  {filteredProducts.map(prod => {
-                    const price = prod.prices[orderType] || prod.prices.dineIn;
+                  {filteredProducts.map((prod) => {
+                    const price = (prod.prices && (prod.prices[orderType] || prod.prices.dineIn)) || 0;
                     const hpp = calculateProductHPP(prod.recipe);
                     const profit = price - hpp;
 
@@ -1124,7 +1379,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                   </div>
                   <div className="flex items-center space-x-1 font-extrabold text-amber-400 text-sm">
                     <span>Rp {grandTotal.toLocaleString('id-ID')}</span>
-                    <ChevronRight className="w-4 h-4"/>
+                    <ChevronRight className="w-4 h-4" />
                   </div>
                 </button>
               </div>
@@ -1132,11 +1387,11 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
 
             {isMobileCartOpen && (
               <div className="md:hidden fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-40 flex flex-col justify-end">
-                <div className="bg-white rounded-t-3xl max-h-[85vh] flex flex-col overflow-hidden animate-in slide-in-from-bottom">
+                <div className="bg-white rounded-t-3xl max-h-[85vh] flex flex-col overflow-hidden">
                   <div className="p-3 bg-slate-100 flex justify-between items-center border-b">
                     <span className="font-bold text-xs text-slate-700">Rincian Pesanan Kasir</span>
                     <button onClick={() => setIsMobileCartOpen(false)} className="p-1 bg-white rounded-full border">
-                      <X className="w-4 h-4 text-slate-600"/>
+                      <X className="w-4 h-4 text-slate-600" />
                     </button>
                   </div>
                   <div className="flex-1 overflow-y-auto">
@@ -1153,7 +1408,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           <div className="p-4 sm:p-6 max-w-md mx-auto w-full overflow-y-auto space-y-4">
             <div className="bg-white p-5 sm:p-6 rounded-2xl shadow-sm border space-y-4 text-xs">
               <div className="flex justify-between items-center border-b pb-2">
-                <h3 className="font-bold text-sm text-slate-800">Shift & Absensi Kasir: {currentOutletObj.name}</h3>
+                <h3 className="font-bold text-sm text-slate-800">Shift & Absensi Kasir</h3>
                 <span className="bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded text-[10px]">
                   {currentOutletObj.name}
                 </span>
@@ -1185,7 +1440,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                     status: 'open'
                   };
 
-                  setActiveShiftsMap({ ...activeShiftsMap, [activeOutletId]: newShiftObj });
+                  setActiveShiftsMap((prev) => ({ ...prev, [activeOutletId]: newShiftObj }));
                 }} className="space-y-3">
                   <div>
                     <label className="block mb-1 font-semibold text-slate-700">Nama Kasir Bertugas</label>
@@ -1209,7 +1464,16 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                     <p>Status Shift: <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-bold text-[10px]">AKTIF</span></p>
                     <p>Kasir Bertugas: <strong>{currentShift.cashierName}</strong></p>
                     <p>Jam Buka Toko: <strong className="text-amber-600">{currentShift.startTime} WIB</strong></p>
-                    <p>Modal Kas Awal: <strong>Rp {currentShift.startCash.toLocaleString('id-ID')}</strong></p>
+                    <p>Modal Kas Awal: <strong>Rp {(currentShift.startCash || 0).toLocaleString('id-ID')}</strong></p>
+                    {currentShift.openPhoto && (
+                      <button
+                        type="button"
+                        onClick={() => setViewingProofModal(currentShift.openPhoto)}
+                        className="text-amber-700 font-bold inline-flex items-center hover:underline"
+                      >
+                        <Eye className="w-3.5 h-3.5 mr-1" /> Lihat Foto Buka Toko
+                      </button>
+                    )}
                   </div>
 
                   <div className="space-y-1">
@@ -1220,10 +1484,10 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       onChange={(e) => {
                         const val = e.target.value;
                         setCashierNotes(val);
-                        setActiveShiftsMap({
-                          ...activeShiftsMap,
+                        setActiveShiftsMap((prev) => ({
+                          ...prev,
                           [activeOutletId]: { ...currentShift, cashierNotes: val }
-                        });
+                        }));
                       }}
                       placeholder="Catat kendala atau catatan khusus..."
                       className="w-full p-2.5 border rounded-xl text-xs bg-amber-50/40 focus:bg-white"
@@ -1231,7 +1495,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                   </div>
 
                   <button onClick={generateWhatsAppReport} className="w-full bg-emerald-600 text-white font-bold py-3 rounded-xl flex items-center justify-center active:scale-98 transition">
-                    <MessageSquare className="w-4 h-4 mr-1.5"/> Kirim Rekap WA Ke Owner
+                    <MessageSquare className="w-4 h-4 mr-1.5" /> Kirim Rekap WA Ke Owner
                   </button>
 
                   <form onSubmit={async (e) => {
@@ -1259,10 +1523,12 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       status: 'closed'
                     };
 
-                    setShiftHistory([closedShift, ...shiftHistory]);
-                    const copyShifts = { ...activeShiftsMap };
-                    delete copyShifts[activeOutletId];
-                    setActiveShiftsMap(copyShifts);
+                    setShiftHistory((prev) => [closedShift, ...prev]);
+                    setActiveShiftsMap((prev) => {
+                      const copy = { ...prev };
+                      delete copy[activeOutletId];
+                      return copy;
+                    });
                     setCashierNotes('');
                     alert(`Shift Outlet "${currentOutletObj.name}" Berhasil Ditutup!`);
                   }} className="pt-3 border-t space-y-3">
@@ -1272,7 +1538,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       <input required type="number" name="endCashPhysical" className="w-full p-2.5 border rounded-xl" placeholder="Hitung uang di laci" />
                     </div>
                     <div>
-                      <label className="block mb-1 font-medium text-rose-600 font-bold">Foto Bukti Pembersihan Outlet * (Wajib)</label>
+                      <label className="block mb-1 text-rose-600 font-bold">Foto Bukti Pembersihan Outlet * (Wajib)</label>
                       <input required type="file" name="closePhoto" accept="image/*" capture="environment" className="w-full text-[11px]" />
                     </div>
                     <button type="submit" className="w-full bg-slate-900 text-white font-bold py-3 rounded-xl active:scale-98 transition">
@@ -1286,18 +1552,42 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
             {shiftHistory.length > 0 && (
               <div className="bg-white p-4 rounded-2xl border space-y-2 text-xs">
                 <h4 className="font-bold text-slate-800">Riwayat Shift & Absensi ({currentOutletObj.name})</h4>
-                <div className="space-y-2 max-h-48 overflow-y-auto">
-                  {shiftHistory.map(sh => (
-                    <div key={sh.id} className="p-2.5 bg-slate-50 rounded-xl border flex justify-between items-center">
-                      <div>
-                        <span className="font-bold text-slate-800">{sh.cashierName}</span>
-                        <div className="text-[10px] text-slate-500">
-                          {getDisplayDate(sh.startDate)} • Buka {sh.startTime} - Tutup {sh.endTime || '-'}
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {shiftHistory.map((sh) => (
+                    <div key={sh.id} className="p-2.5 bg-slate-50 rounded-xl border space-y-1.5">
+                      <div className="flex justify-between items-center">
+                        <div>
+                          <span className="font-bold text-slate-800">{sh.cashierName}</span>
+                          <div className="text-[10px] text-slate-500">
+                            {getDisplayDate(sh.startDate)} • Buka {sh.startTime} - Tutup {sh.endTime || '-'}
+                          </div>
+                        </div>
+                        <div className="text-right font-bold text-slate-700">
+                          Rp {(sh.endCashPhysical || 0).toLocaleString('id-ID')}
                         </div>
                       </div>
-                      <div className="text-right font-bold text-slate-700">
-                        Rp {(sh.endCashPhysical || 0).toLocaleString('id-ID')}
-                      </div>
+                      {(sh.openPhoto || sh.closePhoto) && (
+                        <div className="flex gap-2">
+                          {sh.openPhoto && (
+                            <button
+                              type="button"
+                              onClick={() => setViewingProofModal(sh.openPhoto)}
+                              className="text-[10px] bg-white border px-2 py-0.5 rounded text-slate-700 font-semibold"
+                            >
+                              Foto Buka
+                            </button>
+                          )}
+                          {sh.closePhoto && (
+                            <button
+                              type="button"
+                              onClick={() => setViewingProofModal(sh.closePhoto)}
+                              className="text-[10px] bg-white border px-2 py-0.5 rounded text-slate-700 font-semibold"
+                            >
+                              Foto Tutup
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1324,7 +1614,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                 />
                 {activeRole === 'owner' && (
                   <button onClick={() => setIsIngredientModalOpen(true)} className="bg-amber-500 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center">
-                    <Plus className="w-4 h-4 mr-1"/> Tambah Bahan
+                    <Plus className="w-4 h-4 mr-1" /> Tambah Bahan
                   </button>
                 )}
               </div>
@@ -1348,7 +1638,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       <td colSpan={6} className="p-6 text-center text-slate-400 italic">Belum ada bahan baku untuk outlet ini.</td>
                     </tr>
                   ) : (
-                    filteredIngredients.map(ing => {
+                    filteredIngredients.map((ing) => {
                       const isLow = ing.stock <= ing.minStock;
                       return (
                         <tr key={ing.id} className={isLow ? 'bg-amber-50/60' : 'hover:bg-slate-50'}>
@@ -1359,7 +1649,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                           <td className="p-3">
                             {isLow ? (
                               <span className="bg-rose-100 text-rose-800 px-2 py-0.5 rounded font-bold text-[10px] flex items-center w-fit">
-                                <AlertTriangle className="w-3 h-3 mr-1"/> Menipis
+                                <AlertTriangle className="w-3 h-3 mr-1" /> Menipis
                               </span>
                             ) : (
                               <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-bold text-[10px]">Aman</span>
@@ -1380,7 +1670,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                                 onClick={() => handleDeleteIngredient(ing.id, ing.name)}
                                 className="bg-rose-100 text-rose-700 hover:bg-rose-200 p-1 rounded"
                               >
-                                <Trash2 className="w-3.5 h-3.5"/>
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </td>
                           )}
@@ -1398,7 +1688,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                 <p className="text-slate-400">Belum ada riwayat penambahan stok.</p>
               ) : (
                 <div className="divide-y max-h-48 overflow-y-auto">
-                  {restockLogs.map(log => (
+                  {restockLogs.map((log) => (
                     <div key={log.id} className="py-2 flex justify-between items-center text-slate-600">
                       <div>
                         <span className="font-bold text-slate-800">{log.ingredientName}</span> (+{log.amount} {log.unit})
@@ -1406,7 +1696,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       </div>
                       <div className="text-right">
                         <span className="font-semibold text-amber-600 bg-amber-50 px-2 py-0.5 rounded text-[10px] border border-amber-200">
-                          📅 {getDisplayDate(log.dateStr)}
+                          {getDisplayDate(log.dateStr)}
                         </span>
                         <span className="text-[10px] text-slate-400 block mt-0.5">{log.timeStr} WIB</span>
                       </div>
@@ -1424,7 +1714,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
             <div className="grid md:grid-cols-3 gap-4">
               <div className="bg-white p-4 sm:p-5 rounded-2xl border space-y-3 text-xs h-fit">
                 <h3 className="font-bold text-sm text-slate-800 flex items-center">
-                  <Receipt className="w-4 h-4 mr-1 text-amber-600"/> Catat Pengeluaran ({currentOutletObj.name})
+                  <Receipt className="w-4 h-4 mr-1 text-amber-600" /> Catat Pengeluaran ({currentOutletObj.name})
                 </h3>
                 <form onSubmit={handleAddExpense} className="space-y-3">
                   <div>
@@ -1468,7 +1758,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                         <td colSpan={4} className="p-6 text-center text-slate-400 italic">Belum ada data pengeluaran.</td>
                       </tr>
                     ) : (
-                      expenses.map(exp => (
+                      expenses.map((exp) => (
                         <tr key={exp.id}>
                           <td className="p-3 text-slate-500">{getDisplayDate(exp.dateStr)} {exp.timeStr}</td>
                           <td className="p-3 font-bold text-slate-800">{exp.title}</td>
@@ -1487,14 +1777,19 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         {/* TAB 5: KELOLA MENU & RESEP HPP (OWNER ONLY) */}
         {currentTab === 'products' && activeRole === 'owner' && (
           <div className="p-4 sm:p-6 max-w-5xl mx-auto w-full space-y-4 overflow-y-auto">
-            <div className="flex justify-between items-center">
+            <div className="flex flex-wrap justify-between items-center gap-2">
               <div>
                 <h3 className="font-bold text-sm sm:text-base">Daftar Menu & Resep HPP ({currentOutletObj.name})</h3>
                 <p className="text-xs text-slate-500">Tentukan resep bahan baku untuk otomatisasi hitung HPP dan pemotongan stok.</p>
               </div>
-              <button onClick={() => handleOpenProductModal()} className="bg-amber-500 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center">
-                <Plus className="w-4 h-4 mr-1"/> Tambah Menu
-              </button>
+              <div className="flex items-center space-x-2">
+                <button onClick={() => setIsOutletModalOpen(true)} className="sm:hidden bg-slate-900 text-white font-bold px-3 py-1.5 rounded-lg text-xs flex items-center">
+                  <Store className="w-3.5 h-3.5 mr-1" /> + Outlet
+                </button>
+                <button onClick={() => handleOpenProductModal()} className="bg-amber-500 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center">
+                  <Plus className="w-4 h-4 mr-1" /> Tambah Menu
+                </button>
+              </div>
             </div>
 
             <div className="bg-white rounded-2xl shadow-sm border overflow-x-auto">
@@ -1519,8 +1814,8 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       </td>
                     </tr>
                   ) : (
-                    products.map(p => {
-                      const price = p.prices.dineIn;
+                    products.map((p) => {
+                      const price = (p.prices && p.prices.dineIn) || 0;
                       const hpp = calculateProductHPP(p.recipe);
                       const profit = price - hpp;
 
@@ -1534,7 +1829,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                           <td className="p-3">
                             {p.customGroups && p.customGroups.length > 0 ? (
                               <div className="flex flex-wrap gap-1">
-                                {p.customGroups.map(g => (
+                                {p.customGroups.map((g) => (
                                   <span key={g.id} className="bg-amber-100 text-amber-800 text-[10px] px-1.5 py-0.5 rounded font-semibold">
                                     {g.name} ({g.options.length})
                                   </span>
@@ -1548,7 +1843,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                             {p.recipe && p.recipe.length > 0 ? (
                               <div className="space-y-0.5">
                                 {p.recipe.map((rec, rIdx) => {
-                                  const ingObj = ingredients.find(i => i.id === rec.ingredientId);
+                                  const ingObj = ingredients.find((i) => i.id === rec.ingredientId);
                                   return (
                                     <div key={rIdx} className="text-[10px] bg-slate-100 px-2 py-0.5 rounded w-fit">
                                       {ingObj ? ingObj.name : 'Bahan'}: {rec.qty} {ingObj ? ingObj.unit : ''}
@@ -1562,10 +1857,10 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                           </td>
                           <td className="p-3 text-right space-x-1">
                             <button onClick={() => handleOpenProductModal(p)} className="p-1 bg-slate-100 rounded">
-                              <Edit className="w-3.5 h-3.5"/>
+                              <Edit className="w-3.5 h-3.5" />
                             </button>
-                            <button onClick={() => setProducts(products.filter(x => x.id !== p.id))} className="p-1 bg-rose-50 text-rose-600 rounded">
-                              <Trash2 className="w-3.5 h-3.5"/>
+                            <button onClick={() => setProducts((prev) => prev.filter((x) => x.id !== p.id))} className="p-1 bg-rose-50 text-rose-600 rounded">
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </td>
                         </tr>
@@ -1617,27 +1912,27 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                   onClick={generateWhatsAppReport}
                   className="bg-emerald-600 text-white px-2.5 py-1 rounded font-bold flex items-center text-xs"
                 >
-                  <MessageSquare className="w-3.5 h-3.5 mr-1"/> WA
+                  <MessageSquare className="w-3.5 h-3.5 mr-1" /> WA
                 </button>
 
                 <button
                   onClick={() => setIsEmailModalOpen(true)}
                   className="bg-slate-900 text-white px-2.5 py-1 rounded font-bold flex items-center text-xs"
                 >
-                  <Mail className="w-3.5 h-3.5 mr-1"/> Email
+                  <Mail className="w-3.5 h-3.5 mr-1" /> Email
                 </button>
               </div>
             </div>
 
             {(() => {
-              const txList = transactions.filter(t => {
-                if (t.status !== 'completed') return false;
-                return reportFilterType === 'daily' ? t.dateStr === reportDate : t.monthStr === reportMonth;
-              });
+              const txList = transactions.filter((t) =>
+                t.status === 'completed' &&
+                (reportFilterType === 'daily' ? t.dateStr === reportDate : t.monthStr === reportMonth)
+              );
 
-              const expList = expenses.filter(e => {
-                return reportFilterType === 'daily' ? e.dateStr === reportDate : e.monthStr === reportMonth;
-              });
+              const expList = expenses.filter((e) =>
+                reportFilterType === 'daily' ? e.dateStr === reportDate : e.monthStr === reportMonth
+              );
 
               const omset = txList.reduce((a, b) => a + b.grandTotal, 0);
               const totalHpp = txList.reduce((a, b) => a + (b.totalHpp || 0), 0);
@@ -1676,7 +1971,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           <div className="p-4 sm:p-6 max-w-5xl mx-auto w-full space-y-4 overflow-y-auto">
             <h3 className="font-bold text-sm sm:text-base">Riwayat Transaksi Pelanggan ({currentOutletObj.name})</h3>
             <div className="bg-white rounded-2xl border overflow-x-auto">
-              <table className="w-full text-left text-xs min-w-[600px]">
+              <table className="w-full text-left text-xs min-w-[650px]">
                 <thead className="bg-slate-50 border-b">
                   <tr>
                     <th className="p-3">Antrean</th>
@@ -1697,7 +1992,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       </td>
                     </tr>
                   ) : (
-                    transactions.map(t => (
+                    transactions.map((t) => (
                       <tr key={t.id} className={t.status === 'voided' ? 'bg-rose-50/50' : 'hover:bg-slate-50'}>
                         <td className="p-3 font-bold">{t.queueNum}</td>
                         <td className="p-3 text-slate-500">
@@ -1705,7 +2000,21 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                           <div className="text-[10px]">{t.timeStr}</div>
                         </td>
                         <td className="p-3 font-medium">{t.customerName}</td>
-                        <td className="p-3 uppercase font-semibold">{t.paymentMethod}</td>
+                        <td className="p-3">
+                          <span className="uppercase font-semibold">{t.paymentMethod}</span>
+                          {t.paymentProofPhoto && (
+                            <button
+                              type="button"
+                              onClick={() => setViewingProofModal(t.paymentProofPhoto)}
+                              className="block text-[10px] text-amber-700 font-bold hover:underline"
+                            >
+                              Lihat Bukti
+                            </button>
+                          )}
+                          {!t.paymentProofPhoto && t.paymentMissingReason && (
+                            <span className="block text-[10px] text-slate-400 italic">{t.paymentMissingReason}</span>
+                          )}
+                        </td>
                         <td className="p-3 font-bold text-rose-600">Rp {(t.totalHpp || 0).toLocaleString('id-ID')}</td>
                         <td className="p-3 text-right font-bold">Rp {t.grandTotal.toLocaleString('id-ID')}</td>
                         <td className="p-3">
@@ -1719,7 +2028,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                               onClick={() => handleDeleteTransaction(t.id)}
                               className="p-1 bg-rose-100 text-rose-700 hover:bg-rose-200 rounded"
                             >
-                              <Trash2 className="w-3.5 h-3.5"/>
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </td>
                         )}
@@ -1737,35 +2046,35 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
       {/* MOBILE BOTTOM NAVIGATION BAR */}
       <div className="md:hidden fixed bottom-0 left-0 right-0 bg-slate-900 border-t border-slate-800 text-slate-400 flex justify-around items-center py-2 z-30 px-1">
         <button onClick={() => setCurrentTab('pos')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'pos' ? 'text-amber-400' : ''}`}>
-          <ShoppingBag className="w-5 h-5"/>
+          <ShoppingBag className="w-5 h-5" />
           <span>Kasir</span>
         </button>
         <button onClick={() => setCurrentTab('shift')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'shift' ? 'text-amber-400' : ''}`}>
-          <Clock className="w-5 h-5"/>
+          <Clock className="w-5 h-5" />
           <span>Shift</span>
         </button>
         <button onClick={() => setCurrentTab('stock')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'stock' ? 'text-amber-400' : ''}`}>
-          <PackageCheck className="w-5 h-5"/>
+          <PackageCheck className="w-5 h-5" />
           <span>Stok</span>
         </button>
         <button onClick={() => setCurrentTab('expenses')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'expenses' ? 'text-amber-400' : ''}`}>
-          <Receipt className="w-5 h-5"/>
-          <span>Pengeluaran</span>
+          <Receipt className="w-5 h-5" />
+          <span>Biaya</span>
         </button>
         {activeRole === 'owner' && (
           <>
             <button onClick={() => setCurrentTab('products')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'products' ? 'text-amber-400' : ''}`}>
-              <Layers className="w-5 h-5"/>
+              <Layers className="w-5 h-5" />
               <span>Menu</span>
             </button>
             <button onClick={() => setCurrentTab('reports')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'reports' ? 'text-amber-400' : ''}`}>
-              <TrendingUp className="w-5 h-5"/>
+              <TrendingUp className="w-5 h-5" />
               <span>Laporan</span>
             </button>
           </>
         )}
         <button onClick={() => setCurrentTab('history')} className={`flex flex-col items-center text-[10px] font-semibold ${currentTab === 'history' ? 'text-amber-400' : ''}`}>
-          <Receipt className="w-5 h-5"/>
+          <Receipt className="w-5 h-5" />
           <span>Riwayat</span>
         </button>
       </div>
@@ -1775,8 +2084,8 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-4 text-xs">
             <div className="flex justify-between items-center font-bold text-sm border-b pb-2">
-              <span className="flex items-center"><Store className="w-4 h-4 mr-1 text-amber-500"/> Tambah Outlet Baru</span>
-              <button onClick={() => setIsOutletModalOpen(false)}><X className="w-5 h-5 text-slate-400"/></button>
+              <span className="flex items-center"><Store className="w-4 h-4 mr-1 text-amber-500" /> Tambah Outlet Baru</span>
+              <button onClick={() => setIsOutletModalOpen(false)}><X className="w-5 h-5 text-slate-400" /></button>
             </div>
             <form onSubmit={handleCreateOutletFromScratch} className="space-y-3">
               <div>
@@ -1797,11 +2106,11 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-md rounded-2xl p-5 space-y-4 text-xs">
             <div className="flex justify-between items-center font-bold text-sm border-b pb-2">
-              <span className="flex items-center"><Settings className="w-4 h-4 mr-1 text-amber-500"/> Kelola Daftar Outlet</span>
-              <button onClick={() => setIsManageOutletsModalOpen(false)}><X className="w-5 h-5 text-slate-400"/></button>
+              <span className="flex items-center"><Settings className="w-4 h-4 mr-1 text-amber-500" /> Kelola Daftar Outlet</span>
+              <button onClick={() => setIsManageOutletsModalOpen(false)}><X className="w-5 h-5 text-slate-400" /></button>
             </div>
             <div className="divide-y max-h-60 overflow-y-auto">
-              {outlets.map(o => (
+              {outlets.map((o) => (
                 <div key={o.id} className="py-2.5 flex justify-between items-center">
                   <div>
                     <span className="font-bold text-slate-800 text-xs block">{o.name}</span>
@@ -1815,7 +2124,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                       onClick={() => handleDeleteOutlet(o.id, o.name)}
                       className="p-1.5 bg-rose-100 text-rose-700 hover:bg-rose-200 disabled:opacity-40 rounded-lg"
                     >
-                      <Trash2 className="w-3.5 h-3.5"/>
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
@@ -1835,17 +2144,17 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                 <h3 className="font-bold text-sm">{customizingProduct.name}</h3>
                 <p className="text-[11px] text-amber-400">Pilih varian / topping pesanan</p>
               </div>
-              <button onClick={() => setCustomizingProduct(null)} className="text-slate-400 hover:text-white"><X className="w-5 h-5"/></button>
+              <button onClick={() => setCustomizingProduct(null)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
             </div>
             <div className="p-4 flex-1 overflow-y-auto space-y-4 text-xs">
-              {customizingProduct.customGroups.map(group => (
+              {(customizingProduct.customGroups || []).map((group) => (
                 <div key={group.id} className="space-y-1.5">
                   <h4 className="font-bold text-slate-700 uppercase text-[10px]">{group.name}</h4>
                   <div className="grid grid-cols-2 gap-2">
-                    {group.options.map(opt => {
+                    {(group.options || []).map((opt) => {
                       const isSelected = selectedCustoms[group.name] && (
                         Array.isArray(selectedCustoms[group.name])
-                          ? selectedCustoms[group.name].some(o => o.name === opt.name)
+                          ? selectedCustoms[group.name].some((o) => o.name === opt.name)
                           : selectedCustoms[group.name].name === opt.name
                       );
                       return (
@@ -1856,8 +2165,8 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                               setSelectedCustoms({ ...selectedCustoms, [group.name]: opt });
                             } else {
                               const currentList = selectedCustoms[group.name] || [];
-                              const exists = currentList.some(o => o.name === opt.name);
-                              const updated = exists ? currentList.filter(o => o.name !== opt.name) : [...currentList, opt];
+                              const exists = currentList.some((o) => o.name === opt.name);
+                              const updated = exists ? currentList.filter((o) => o.name !== opt.name) : [...currentList, opt];
                               setSelectedCustoms({ ...selectedCustoms, [group.name]: updated });
                             }
                           }}
@@ -1890,7 +2199,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           <div className="bg-white w-full max-w-sm rounded-2xl shadow-xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-center font-bold text-sm border-b pb-2">
               <span>Pembayaran Transaksi</span>
-              <button onClick={() => setIsCheckoutModalOpen(false)}><X className="w-5 h-5 text-slate-400"/></button>
+              <button onClick={() => setIsCheckoutModalOpen(false)}><X className="w-5 h-5 text-slate-400" /></button>
             </div>
             <div className="bg-slate-900 text-white p-3.5 rounded-xl flex justify-between items-center">
               <span className="text-slate-300 font-medium">TOTAL HASIL</span>
@@ -1925,7 +2234,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
             {paymentMethod !== 'cash' && (
               <div className="space-y-3 pt-2 border-t">
                 <label className="block font-semibold text-slate-700 flex items-center">
-                  <Camera className="w-4 h-4 mr-1 text-amber-600"/> Bukti Foto Pembayaran
+                  <Camera className="w-4 h-4 mr-1 text-amber-600" /> Bukti Foto Pembayaran
                 </label>
                 <input type="file" accept="image/*" capture="environment" onChange={async (e) => {
                   const file = e.target.files[0];
@@ -1969,7 +2278,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
               <span>{lastReceipt.customerName}</span>
             </div>
             <div className="border-b border-dashed my-2"></div>
-            {lastReceipt.items.map(i => (
+            {lastReceipt.items.map((i) => (
               <div key={i.cartItemId} className="flex justify-between">
                 <span>{i.qty}x {i.product.name}</span>
                 <span>Rp {(i.price * i.qty).toLocaleString('id-ID')}</span>
@@ -1993,7 +2302,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           <div className="bg-white w-full max-w-lg rounded-2xl p-5 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between font-bold text-sm border-b pb-2">
               <span>{editingProduct ? 'Edit Menu & Varian' : 'Tambah Menu Baru & Varian'}</span>
-              <button onClick={() => setIsProductModalOpen(false)}><X className="w-5 h-5 text-slate-400"/></button>
+              <button onClick={() => setIsProductModalOpen(false)}><X className="w-5 h-5 text-slate-400" /></button>
             </div>
 
             <form onSubmit={handleSaveProduct} className="space-y-3">
@@ -2096,7 +2405,9 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                             name: nameInput.value.trim(),
                             extraPrice: Number(priceInput.value) || 0
                           };
-                          setFormCustomGroups(formCustomGroups.map(g => g.id === group.id ? { ...g, options: [...g.options, newOpt] } : g));
+                          setFormCustomGroups((prev) => prev.map((g) =>
+                            g.id === group.id ? { ...g, options: [...g.options, newOpt] } : g
+                          ));
                           nameInput.value = '';
                           priceInput.value = '';
                         }}
@@ -2148,7 +2459,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                           }}
                           className="flex-1 p-1.5 border rounded bg-white"
                         >
-                          {ingredients.map(ing => (
+                          {ingredients.map((ing) => (
                             <option key={ing.id} value={ing.id}>
                               {ing.name} (Rp {ing.costPerUnit}/{ing.unit})
                             </option>
@@ -2167,7 +2478,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
                         />
                         <button
                           type="button"
-                          onClick={() => setFormRecipe(formRecipe.filter((_, idx) => idx !== index))}
+                          onClick={() => setFormRecipe((prev) => prev.filter((_, idx) => idx !== index))}
                           className="text-rose-600 p-1 font-bold"
                         >
                           ✕
@@ -2250,11 +2561,11 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
         </div>
       )}
 
-      {/* --- MODAL LIHAT BUKTI PEMBAYARAN --- */}
+      {/* --- MODAL LIHAT BUKTI PEMBAYARAN / ABSENSI --- */}
       {viewingProofModal && (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white w-full max-w-sm rounded-2xl p-4 space-y-3 text-xs text-center">
-            <h4 className="font-bold text-sm text-slate-800">Bukti Pembayaran</h4>
+            <h4 className="font-bold text-sm text-slate-800">Foto Bukti</h4>
             <img src={viewingProofModal} alt="Bukti" className="w-full h-64 object-contain rounded-xl border bg-slate-50" />
             <button onClick={() => setViewingProofModal(null)} className="w-full py-2 bg-slate-900 text-white font-bold rounded-xl">
               Tutup
@@ -2269,7 +2580,7 @@ _Laporan Otomatis Real-time NEXPOS F&B_`;
           <div className="bg-white max-w-lg w-full rounded-2xl p-5 space-y-4 text-xs">
             <div className="flex justify-between items-center font-bold border-b pb-2">
               <span>Kirim Laporan Lengkap via Email</span>
-              <button onClick={() => setIsEmailModalOpen(false)}><X className="w-5 h-5"/></button>
+              <button onClick={() => setIsEmailModalOpen(false)}><X className="w-5 h-5" /></button>
             </div>
             <a
               href={`mailto:owner@outlet.com?subject=Laporan HPP & Keuangan - ${currentOutletObj.name}&body=Halo Owner, Laporan Keuangan Telah Disiapkan.`}
